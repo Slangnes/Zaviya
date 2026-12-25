@@ -277,7 +277,16 @@ case "$DEVICE_MODEL" in
     export GAMESCOPE_IGNORE_TOUCH="${GAMESCOPE_IGNORE_TOUCH:-bottom_touchscreen,path:/1-0038/}"
     # Top panel is DSI-2 on dsi1 (ae96000), the bottom DSI-1 on dsi0 (ae94000),
     # Beta 7 had these the other way round.
-    TOP_BACKLIGHT=/sys/class/backlight/ae96000.dsi.0 ;;
+    TOP_BACKLIGHT=/sys/class/backlight/ae96000.dsi.0
+    # Heat: gamescope keeps to the rate panel-modes allows (60 Hz until 120 is
+    # switched on; by itself it takes the fastest one listed), and holds games
+    # without a frame limit to it, or a light one renders as many frames as the
+    # chip can make. Fast-forward in emulators needs that off: a switch in Zaviya
+    # Control writes the file.
+    export GAMESCOPE_MAX_REFRESH="${GAMESCOPE_MAX_REFRESH:-$MAX_HZ}"
+    if [[ ! -e ${FREE_FRAMES:-/var/lib/konkrd/free-frame-rate} ]]; then
+      export GAMESCOPE_LIMIT_TO_REFRESH="${GAMESCOPE_LIMIT_TO_REFRESH:-1}"
+    fi ;;
   "AYN Thor Lite")
     # The 865 wires the panels the other way round from the Thor: the top
     # panel is on dsi0 (ae94000), the bottom one on dsi1 (ae96000).

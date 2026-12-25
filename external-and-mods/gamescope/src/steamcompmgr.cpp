@@ -1512,6 +1512,15 @@ static int g_nCombinedAppRefreshCycleOverride[gamescope::GAMESCOPE_SCREEN_TYPE_C
 bool g_nCombinedAppRefreshCycleChangeRefresh[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { true, true };
 bool g_nCombinedAppRefreshCycleChangeFPS[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { true, true };
 
+// Zaviya: a light game that nothing limits renders as many frames as the chip
+// can make, most of them never shown, and a handheld runs hot for them. The
+// session turns this on for the AYN Thor (GAMESCOPE_LIMIT_TO_REFRESH=1).
+gamescope::ConVar<bool> cv_limit_to_refresh{ "limit_to_refresh", false, "While no frame limit is set, limit games to the screen's refresh rate." };
+
+// Zaviya: the root window's GAMESCOPE_DYNAMIC_REFRESH, which the bottom
+// screen's refresh switch sets.
+static int g_nPropertyRefreshRate[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { 0, 0 };
+
 static void _update_app_target_refresh_cycle()
 {
 	if ( !GetBackend()->GetCurrentConnector() )
@@ -1520,19 +1529,28 @@ static void _update_app_target_refresh_cycle()
 	gamescope::GamescopeScreenType type = GetBackend()->GetCurrentConnector()->GetScreenType();
 
 	int target_fps = g_nCombinedAppRefreshCycleOverride[type];
+	const bool bFrameLimit = target_fps && g_nCombinedAppRefreshCycleChangeFPS[ type ];
 
 	g_nDynamicRefreshRate[ type ] = 0;
-	g_nSteamCompMgrTargetFPS = 0;
+	g_nSteamCompMgrTargetFPS = cv_limit_to_refresh ? gamescope::ConvertmHzToHz( g_nOutputRefresh ) : 0;
+	if ( bFrameLimit )
+		g_nSteamCompMgrTargetFPS = target_fps;
+
+	// The rate picked on the bottom screen counts unless Steam asks for one
+	// itself or has a frame limit that this rate can't show evenly (40 at 60 Hz).
+	const int nPicked = g_nPropertyRefreshRate[ type ];
+	if ( !target_fps || ( bFrameLimit && ( target_fps >= nPicked || nPicked % target_fps == 0 ) ) )
+	{
+		auto rates = GetBackend()->GetCurrentConnector()->GetValidDynamicRefreshRates();
+		if ( std::find( rates.begin(), rates.end(), uint32_t( nPicked ) ) != rates.end() )
+		{
+			g_nDynamicRefreshRate[ type ] = nPicked;
+			return;
+		}
+	}
 
 	if ( !target_fps )
-	{
 		return;
-	}
-
-	if ( g_nCombinedAppRefreshCycleChangeFPS[ type ] )
-	{
-		g_nSteamCompMgrTargetFPS = target_fps;
-	}
 
 	if ( g_nCombinedAppRefreshCycleChangeRefresh[ type ] )
 	{
@@ -3659,7 +3677,11 @@ paint_all( global_focus_t *pFocus, bool async )
 			if ( overlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
 				update_touch_scaling( &frameInfo );
 		}
-		else if ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() )
+		// Zaviya: the blank layer keeps the plane layout steady at scanout. When every
+		// frame is composited anyway (rotation shader), it is only a second full-screen
+		// layer to sample and blend.
+		else if ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() &&
+				  !cv_composite_force && g_uOutputRotation == 0 )
 		{
 			auto tex = vulkan_get_hacky_blank_texture();
 			if ( tex != nullptr && frameInfo.layers.count() < k_nMaxLayers )
@@ -7649,7 +7671,8 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 	{
 		if ( ev->atom == ctx->atoms.gamescopeDynamicRefresh[i] )
 		{
-			g_nDynamicRefreshRate[i] = get_prop( ctx, ctx->root, ctx->atoms.gamescopeDynamicRefresh[i], 0 );
+			g_nPropertyRefreshRate[i] = get_prop( ctx, ctx->root, ctx->atoms.gamescopeDynamicRefresh[i], 0 );
+			hasRepaint = true;
 		}
 	}
 	if ( ev->atom == ctx->atoms.gamescopeLowLatency )
@@ -10317,6 +10340,12 @@ steamcompmgr_main(int argc, char **argv)
 	if ( pchEnableVkBasalt != nullptr && pchEnableVkBasalt[0] == '1' )
 	{
 		cv_composite_force = true;
+	}
+
+	const char *pchLimitToRefresh = getenv( "GAMESCOPE_LIMIT_TO_REFRESH" );
+	if ( pchLimitToRefresh != nullptr && pchLimitToRefresh[0] == '1' )
+	{
+		cv_limit_to_refresh = true;
 	}
 
 	// Enable color mgmt by default.
