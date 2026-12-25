@@ -24,6 +24,11 @@ STATE = "/var/lib/odin3/state.json" if ODIN3D else "/var/lib/konkrd/state.json"
 DAEMON = "odin3d" if ODIN3D else "konkrd"
 BLACKLIST = "/etc/modprobe.d/konkr-mcu.conf"
 FLIP = "/etc/steamos-arm/flip-screen"
+# AYN Thor: with this file panel-modes offers the top screen's 120 Hz too.
+HIGH_REFRESH = "/var/lib/konkrd/high-refresh"
+# AYN Thor: with this one gamescope-session doesn't hold games without a frame
+# limit to the screen's rate.
+FREE_FRAMES = "/var/lib/konkrd/free-frame-rate"
 REQUEST = "/run/konkrd/request"
 INSTALL_DIR = "/usr/share/zaviya-install"
 INSTALL_UNIT = "zaviya-install"
@@ -42,6 +47,11 @@ def gen5() -> bool:
             return "lenovo,baldur" in fh.read().decode(errors="replace").split("\0")
     except OSError:
         return False
+
+
+def thor() -> bool:
+    """AYN Thor, not the Thor Lite (ayn,thor-lite)."""
+    return "ayn,thor" in rd("/sys/firmware/devicetree/base/compatible").split("\0")
 
 
 def tablet() -> bool:
@@ -114,8 +124,11 @@ def load() -> dict[str, Any]:
 
 GAME_FILE = "/run/konkr/game.json"
 FAN_FILE = "/run/konkr/fan.json"
-# konkrd's built-in curves as [temp °C, speed %], for the graph and as the
-# starting point of a new curve. Keep in step with FAN_CURVES in konkrd.
+PROFILES_FILE = "/run/konkr/profiles.json"
+# The built-in curves as [temp °C, speed %], for the graph and as the starting
+# point of a new curve. konkrd writes down the ones it uses on this device
+# (profile_info); these are for odin3d and a konkrd that doesn't yet. Keep in
+# step with FAN_CURVES in konkrd.
 BUILTIN_CURVES = {
     "silent": [[65, 20], [76, 30], [82, 40], [88, 60], [94, 80], [98, 100]],
     "balanced": [[55, 20], [72, 30], [78, 40], [84, 60], [90, 80], [96, 100]],
@@ -189,6 +202,17 @@ def fan_live() -> dict[str, Any] | None:
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def profile_info() -> dict[str, Any]:
+    """What the profiles do on this device, from konkrd: "curves", and on the
+    AYN Thor "cpu_mhz" and "heat_c" per profile. {} without it."""
+    try:
+        with open(PROFILES_FILE, encoding="utf-8") as fh:
+            info = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
 
 
 def save(st: dict[str, Any]) -> None:
@@ -370,6 +394,7 @@ class Plugin:
         leds = glob.glob("/sys/class/leds/*joysticks*") + glob.glob("/sys/class/leds/*-joystick") \
             + glob.glob("/sys/class/leds/rgb:[lr][0-9]") + glob.glob("/sys/class/leds/[lr]:r1")
         fit = model == "KONKR Pocket FIT"
+        info = {} if ODIN3D else profile_info()
         return {
             "model": model,
             "daemon_name": DAEMON,
@@ -377,7 +402,8 @@ class Plugin:
             "rgb": st["rgb"],
             "fan": st["fan"],
             "fan_curves": st.get("fan_curves") or {},
-            "builtin_curves": BUILTIN_CURVES,
+            "builtin_curves": info.get("curves") or BUILTIN_CURVES,
+            "profile_info": {k: info.get(k) or {} for k in ("cpu_mhz", "heat_c")},
             "fan_live": fan_live(),
             "fan_editor": not ODIN3D,
             "perf_games": st.get("perf_games") or {},
@@ -391,6 +417,9 @@ class Plugin:
             # The Lenovo tablets have no fan: no Fan page, no fan choices per game.
             "has_fan": not tablet(),
             "flip": os.path.exists(FLIP),
+            "has_high_refresh": thor(),
+            "high_refresh": os.path.exists(HIGH_REFRESH),
+            "free_frames": os.path.exists(FREE_FRAMES),
             # Tablets: SteamOS on the microSD card next to Android. Handhelds:
             # OpenABL, whose menu picks Android or Linux.
             "has_dualboot": not tablet() or subprocess.run(["sh", "-c", "findmnt -no SOURCE / | grep -q mmcblk || "
@@ -620,6 +649,25 @@ class Plugin:
             os.remove(FLIP)
         await asyncio.to_thread(subprocess.run, ["udevadm", "trigger", "--subsystem-match=input", "--action=change"])
         return os.path.exists(FLIP)
+
+    async def set_high_refresh(self, on: bool = False, **_: Any) -> bool:
+        """AYN Thor: 120 Hz on the top screen. The session reads it when Game
+        Mode starts."""
+        return self._flag(HIGH_REFRESH, on)
+
+    async def set_free_frames(self, on: bool = False, **_: Any) -> bool:
+        """AYN Thor: games may render more frames than the screen shows. Read
+        when Game Mode starts, too."""
+        return self._flag(FREE_FRAMES, on)
+
+    @staticmethod
+    def _flag(path: str, on: bool) -> bool:
+        if on:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+        elif os.path.exists(path):
+            os.remove(path)
+        return os.path.exists(path)
 
     async def boot_android(self, **_: Any) -> bool:
         """Restart into Android: tablets switch back to their Android (ZUXOS or
