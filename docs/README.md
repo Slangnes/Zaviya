@@ -12,3 +12,4 @@ This folder holds notes for building and maintaining Zaviya.
 | [RELEASE-AND-VERSIONING.md](RELEASE-AND-VERSIONING.md) | Version manifest and component upgrades |
 | [CI-PLAN.md](CI-PLAN.md) | GitHub Actions workflows for the 8 Elite |
 | [redmagic6.md](redmagic6.md) | Building for the REDMAGIC 6 |
+| [ayn-thor.md](ayn-thor.md) | Heat and power on the AYN Thor |
