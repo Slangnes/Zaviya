@@ -3,7 +3,7 @@
   "author": "hashtagbasit",
   "api_version": 1,
   "flags": [],
-  "version": "2.0.0",
+  "version": "2.0.1",
   "publish": {
     "tags": ["emulators", "store", "installer", "arm64", "steamos-arm"],
     "description": "Emulators, PC game stores and apps for this device, sized to its chip, straight into the Steam library. Reads your game library and tells you what to get for it.",
