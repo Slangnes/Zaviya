@@ -22,7 +22,6 @@ Window {
 
     property bool shown: false
     property bool atTop: false
-    property bool polling: false
     Binding { target: Ui; property: "s"; value: Math.min(win.width / 1240, win.height / 1080) }
 
     Component.onCompleted: {
@@ -38,7 +37,7 @@ Window {
             shotTimer.file = args[si + 1]
             shotTimer.start()
         }
-        Ui.loadApi(args[args.length - 1])
+        Ui.loadApi(args[args.length - 1], function () { if (shotTimer.file === "") win.poll() })
     }
     Timer {
         id: shotTimer
@@ -48,25 +47,23 @@ Window {
     }
 
     // Shown/hidden and where, from the backend's focus watcher.
-    Timer {
-        interval: 120
-        running: shotTimer.file === ""
-        repeat: true
-        onTriggered: {
-            if (win.polling)
+    // The backend answers when that changes.
+    property string tag: ""
+    function poll() {
+        Ui.request("GET", tag ? "/keyboard?seen=" + tag : "/keyboard", undefined, function (k) {
+            if (!k || !k.tag) {
+                retry.restart()
                 return
-            win.polling = true
-            Ui.request("GET", "/keyboard", undefined, function (k) {
-                win.polling = false
-                if (!k)
-                    return
-                win.atTop = k.dock === "upper"
-                if (k.shown === true && !win.shown)
-                    keys.showStrip("", [])
-                win.shown = k.shown === true
-            })
-        }
+            }
+            win.tag = k.tag
+            Qt.callLater(win.poll)
+            win.atTop = k.dock === "upper"
+            if (k.shown === true && !win.shown)
+                keys.showStrip("", [])
+            win.shown = k.shown === true
+        })
     }
+    Timer { id: retry; interval: 1000; onTriggered: win.poll() }
 
     // Outside the keys (the part of the screen the panel doesn't cover):
     // close, so the next tap reaches the app.

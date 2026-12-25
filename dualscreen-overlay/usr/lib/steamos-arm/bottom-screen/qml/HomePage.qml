@@ -16,7 +16,6 @@ Item {
     property var pinned: []
     property var web: []
     property var hub: []               // Emulator Hub apps (from /hub)
-    property var recent: []            // not shown here any more (the top screen has them)
     readonly property var media: st.media || ({})
     readonly property var st: Ui.st
     readonly property var game: st.game || ({})

@@ -19,7 +19,7 @@ Item {
         return r.length ? r[0] : null
     }
 
-    // Frame rate over the last minute: one sample a second while a game draws.
+    // The last 60 frame rates while a game draws, one every 2 s.
     property var fpsHist: []
     property int fpsAvg: 0
     property int fpsMin: 0
@@ -41,13 +41,13 @@ Item {
             pts.push(Qt.point(w * (60 - fpsHist.length + i) / 59, h - h * Math.min(1, fpsHist[i] / top)))
         return pts
     }
-    // A minute of each reading too, for the sparklines, and this session:
+    // The last 60 of each reading too, for the sparklines, and this session:
     // how long the game has run and the energy it took.
     property var cpuHist: []
     property var gpuHist: []
     property var powHist: []
     property var heatHist: []
-    property int sessionAppid: 0
+    property real sessionAppid: 0        // (too large for an int with a non-Steam game)
     property double sessionStart: 0
     property double lastSample: 0
     property real energyWh: 0
@@ -80,7 +80,8 @@ Item {
             sessionStart = appid ? now : 0
             energyWh = 0
         } else if (appid && lastSample && n.power_w) {
-            energyWh += Math.abs(n.power_w) * Math.min(5, (now - lastSample) / 1000) / 3600
+            // (off the dashboard a reading comes every 15 s; more is a sleep in between)
+            energyWh += Math.abs(n.power_w) * Math.min(20, (now - lastSample) / 1000) / 3600
         }
         if (appid && n.fps) { fpsSum += n.fps; fpsCount++ }
         lastSample = now
@@ -98,7 +99,7 @@ Item {
         var m = Math.floor((Date.now() - sessionStart) / 60000)
         return (m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min")
     }
-    // Battery left at the draw of the last minute (steadier than now).
+    // Battery left at the draw of the last 60 readings (steadier than now).
     function drawLine() {
         var b = st.battery
         if (!b || !b.percent || !powHist.length || b.status === "Charging") return ""
@@ -160,6 +161,7 @@ Item {
             Layout.maximumHeight: item && item.maxHeight ? item.maxHeight : Number.POSITIVE_INFINITY
             Layout.verticalStretchFactor: 20
             Layout.preferredHeight: item ? item.implicitHeight : 0
+            active: dash.visible                 // hidden, it would redraw the screen on every reading
             source: dash.skinUrl
             onLoaded: item.dash = dash
             onStatusChanged: if (status === Loader.Error && source != dash.classicUrl) dash.skinFailed = true

@@ -788,6 +788,414 @@ esac | sed -u "$german"
             self.wait(lambda: "DP flip off -> on" in (self.dir / "log").read_text(), "the plug")
 
 
+class KeptGameSettings(unittest.TestCase):
+    """A game kept with Turbo on the bottom screen's dashboard."""
+
+    def setUp(self):
+        self.mod = load("dashboard", ROOT / "dualscreen-overlay/usr/lib/steamos-arm/bottom-screen/dashboard")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.konkrd, self.away, self.rate = {"profile": "balanced", "fan": {"mode": "auto"}}, 0, 0
+        self.config = {**self.mod.DEFAULT_CONFIG, "per_game": {"5": {"profile": "turbo", "fan_mode": "auto", "fan_fixed": 50}}}
+        for name, value in (("CONFIG_DIR", Path(tmp.name)), ("BEFORE_GAME", Path(tmp.name, "before-game.json")),
+                            ("konkrd", self.request), ("konkrd_state", lambda: {"profile": self.konkrd["profile"], "fan_mode": "auto", "fan_fixed": 50}),
+                            ("refresh_state", lambda: {"rates": [60, 120], "choice": self.rate}),
+                            ("set_refresh", lambda hz: setattr(self, "rate", hz)),
+                            ("load_config", lambda: self.config), ("log", lambda *_: None)):
+            p = mock.patch.object(self.mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def request(self, action):
+        if self.away:
+            self.away -= 1
+            return False
+        if action.startswith("profile-"):
+            self.konkrd["profile"] = action.split("-", 1)[1]
+        return True
+
+    def session(self, *front):
+        """The dashboard's watcher with these games in front, poll by poll,
+        until the device goes off. Returns the profile found at each poll."""
+        found, front = [], list(front)
+
+        def poll():
+            found.append(self.konkrd["profile"])
+            self.mod.STEAM_PROPS["refresh"] = self.rate
+            if not front:
+                raise KeyboardInterrupt         # (watch() goes on after any Exception)
+            game = front.pop(0)
+            if isinstance(game, tuple):         # and konkrd is away for so many requests
+                game, self.away = game
+            return game
+
+        games = self.mod.Games()
+        games.companions, games.poll = lambda *_: None, poll
+        with mock.patch.object(self.mod.time, "sleep", lambda *_: None), self.assertRaises(KeyboardInterrupt):
+            games.watch()
+        return found
+
+    def test_leaving_the_game_puts_the_profile_back(self):
+        self.assertEqual(self.session(5, 5, 0, 0), ["balanced", "turbo", "turbo", "balanced", "balanced"])
+
+    def test_so_does_the_next_start_after_switching_off_in_it(self):
+        self.assertEqual(self.session(5, 5)[-1], "turbo")
+        self.assertEqual(self.session(0, 0, 7, 7), ["turbo", *["balanced"] * 4])
+
+    def test_a_restart_during_the_game_keeps_its_settings(self):
+        self.session(5)
+        self.assertEqual(self.session(5, 5, 5, 0), ["turbo"] * 4 + ["balanced"])
+        self.assertEqual(self.session(0), ["balanced"] * 2)
+
+    def test_what_was_picked_later_stays(self):
+        self.session(5, 5)
+        self.session(0)
+        self.konkrd["profile"] = "silent"
+        self.assertEqual(self.session(0)[-1], "silent")
+        asked = []
+        with mock.patch.object(self.mod, "konkrd", lambda a: asked.append(a) or self.request(a)):
+            self.session(5, 5, 5)
+        self.assertEqual(asked.count("profile-turbo"), 1)       # not over what is changed in the game
+
+    def test_from_one_kept_game_to_another(self):
+        self.config["per_game"]["7"] = {"profile": "silent", "fan_mode": "auto", "fan_fixed": 50}
+        self.assertEqual(self.session(5, 7, 0), ["balanced", "turbo", "silent", "balanced"])
+
+    def test_it_waits_for_a_konkrd_that_is_starting(self):
+        self.session(5)
+        self.assertEqual(self.session((0, 4), 0, 0, 0), ["turbo"] * 3 + ["balanced"] * 2)      # (told twice each time)
+        self.assertFalse(self.mod.BEFORE_GAME.exists())
+        self.assertEqual(self.session(5, (0, 2), 7, 7), ["balanced", "turbo", "turbo", "balanced", "balanced"])
+        self.assertEqual(self.session(5, (0, 2), 5, 5, 0, 0), ["balanced"] + ["turbo"] * 4 + ["balanced"] * 2)
+
+    def test_the_refresh_rate_goes_back_too_unless_it_was_another_session(self):
+        self.config["per_game"]["5"]["refresh"] = 120
+        self.rate = 60
+        self.session(5, 5)
+        self.assertEqual(self.rate, 120)
+        self.session(5, 0, 0)                                   # only this service started again
+        self.assertEqual(self.rate, 60)
+        self.session(5, 5)
+        self.session(0)                                         # ... and the game ended meanwhile
+        self.assertEqual(self.rate, 60)
+        self.session(5, 5)
+        self.rate = 0                                           # a new gamescope
+        self.session(0, 0)
+        self.assertEqual((self.rate, self.konkrd["profile"]), (0, "balanced"))
+
+
+class BottomScreen(unittest.TestCase):
+    """The bottom screen waits for news instead of asking, and its panel can
+    really go off."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.ran, self.now = Path(tmp.name), [], None
+        env = {"HOME": tmp.name, "XDG_RUNTIME_DIR": tmp.name, "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-1"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.mod = load("dashboard", ROOT / "dualscreen-overlay/usr/lib/steamos-arm/bottom-screen/dashboard")
+        self.config = dict(self.mod.DEFAULT_CONFIG)
+        for name, value in (("run", lambda *cmd, **_: self.ran.append(cmd) or ""), ("log", lambda *_: None),
+                            ("load_config", lambda: self.config), ("show_dashboard", lambda: None),
+                            ("dual_backlight", lambda req=None: self.ran.append(req))):
+            p = mock.patch.object(self.mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def waiting(self, read, seen):
+        """A page that waits for news: the list its answer arrives in."""
+        got = []
+        page = threading.Thread(target=lambda: got.append(self.mod.CHANGES.answer(seen, read)), daemon=True)
+        page.start()
+        time.sleep(0.1)
+        self.assertEqual(got, [], "answered although nothing had changed")
+        return page, got
+
+    def api(self):
+        """Asks the backend over HTTP, as the pages do."""
+        server = self.mod.ThreadingHTTPServer(("127.0.0.1", 0), self.mod.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def ask(path, body=None):
+            c = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            c.request("GET" if body is None else "POST", path, json.dumps(body or {}), {"X-Token": self.mod.TOKEN})
+            with contextlib.closing(c):
+                return json.loads(c.getresponse().read())
+        return ask
+
+    def test_the_pages_requests_wait_for_news(self):
+        ask = self.api()
+        for path, change, said in (("/nav", lambda: self.mod.NAV.show("dash"), lambda a: a["nav"]["page"] == "dash"),
+                                   ("/keyboard", lambda: self.mod.KEYBOARD.set(True, True), lambda a: a["shown"])):
+            got, tag = [], ask(path)["tag"]
+            page = threading.Thread(target=lambda: got.append(ask(f"{path}?seen={tag}")), daemon=True)     # noqa: B023
+            page.start()
+            time.sleep(0.4)
+            self.assertEqual(got, [], f"{path} answered although nothing had changed")
+            change()
+            page.join(2)
+            self.assertEqual([said(a) for a in got], [True], path)
+
+    def test_turn_off_and_on_again(self):
+        ask = self.api()
+        for on, told in ((False, ["1"]), (True, ["0"])):
+            ask("/brightness", {"bottom_on": on})
+            self.assertEqual((self.panel(), ask("/nav")["bottom_on"]), (told, on))
+
+    def test_a_touch_reaches_it(self):
+        fifo, woke = self.dir / "event", threading.Event()
+        os.mkfifo(fifo)
+        fd = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(self.mod, "touch_event_nodes", lambda: [str(fifo)]), mock.patch.object(self.mod, "nudge_steam"), \
+             mock.patch.object(self.mod.PANEL, "touched", woke.set):
+            threading.Thread(target=self.mod.watch_touch_activity, daemon=True).start()
+            os.write(fd, struct.pack("@qqHHi", 0, 0, 3, 0, 1))
+            self.assertTrue(woke.wait(2))
+
+    def test_the_game_in_front_is_seen(self):
+        out = "GAMESCOPE_FOCUSED_APP(CARDINAL) = 5\nGAMESCOPE_DYNAMIC_REFRESH(CARDINAL) = 60\n"
+        games, passes, real = self.mod.Games(), iter((None, None)), time.sleep
+
+        def sleep(seconds):
+            if seconds != 3:                # another thread's
+                real(seconds)
+            elif next(passes, 1):
+                raise KeyboardInterrupt
+        before = self.mod.CHANGES.gen
+        with mock.patch.object(self.mod, "run", lambda *_a, **_k: out), mock.patch.object(self.mod.time, "sleep", sleep), \
+             mock.patch.object(self.mod.PANEL, "idle") as idle:
+            self.assertRaises(KeyboardInterrupt, games.watch)
+        self.assertEqual((games.appid, self.mod.STEAM_PROPS["refresh"]), (5, 60))
+        self.assertEqual([c.args for c in idle.call_args_list], [(5,), (5,)])
+        self.assertGreater(self.mod.CHANGES.gen, before)
+
+    def test_the_keyboard_window_hears_of_each_change(self):
+        keyboard = self.mod.KEYBOARD
+        tag = self.mod.CHANGES.answer(None, keyboard.state)["tag"]
+        # the second one is a tap on another field: open already, other half
+        for change, state in (((True, True), (True, "upper")), ((True, False), (True, "lower")),
+                              ((False, None), (False, "lower"))):
+            page, got = self.waiting(keyboard.state, tag)
+            keyboard.set(*change)
+            page.join(2)
+            self.assertEqual([(a["shown"], a["dock"]) for a in got], [state])
+            tag = got[0]["tag"]
+
+    def test_a_change_gets_through_while_a_page_looks_what_runs(self):
+        # what runs is behind a lock that an app start holds while it tells about a change
+        state, stuck = {"page": "home"}, []
+
+        def again():
+            if not stuck:
+                change = threading.Thread(target=self.mod.CHANGES.bump, daemon=True)
+                change.start()
+                change.join(3)
+                stuck.append(change.is_alive())
+            return 0.05
+
+        with mock.patch.object(self.mod.Changes, "WAIT_S", 0.3):
+            tag = self.mod.CHANGES.answer(None, lambda: state)["tag"]
+            self.mod.CHANGES.answer(tag, lambda: state, again)
+        self.assertEqual(stuck, [False])
+
+    def test_the_page_hears_that_no_app_covers_it_any_more(self):
+        # it got no stats meanwhile, and would only ask again after 15 s in a game
+        def shown():
+            return {"shown": self.mod.Handler.nav()["shown"]}
+        self.mod.set_base_window(None)
+        first = self.mod.CHANGES.answer(None, shown)
+        self.assertFalse(first["shown"])
+        page, got = self.waiting(shown, first["tag"])
+        self.mod.set_base_window("0x1", dashboard=True)
+        page.join(2)
+        self.assertEqual([a["shown"] for a in got], [True])
+
+    def test_starting_an_app_that_runs_brings_it_to_the_front(self):
+        # the button for the game guide always says "start"; this froze the whole screen
+        app = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(app.wait)
+        self.addCleanup(app.kill)
+        self.mod.APPS.procs["web:guide"] = app
+        done = []
+        with mock.patch.object(self.mod, "toplevel_windows", lambda: [("0x20", "Game Guide")]), \
+             mock.patch.object(self.mod, "window_pid", lambda wid: app.pid):
+            tap = threading.Thread(target=lambda: done.append(self.mod.APPS.launch("web:guide")), daemon=True)
+            tap.start()
+            tap.join(3)
+        self.assertEqual(done, [True])
+        self.assertEqual(self.mod.NAV.state()["front"], "web:guide")
+
+    def test_the_frame_rate_stays_until_the_next_one_is_overdue(self):
+        reader = object.__new__(self.mod.FpsReader)     # gamescope tells it every 300 frames
+        for fps, age, shown in ((60.0, 5.2, 60), (60.0, 8, None), (30.0, 10.4, 30), (120.0, 2.7, 120),
+                                (120.0, 4, None), (5.0, 21, None)):
+            reader.fps, reader.at = fps, time.monotonic() - age
+            self.assertEqual(reader.get(), shown, f"{fps} fps, {age} s old")
+
+    def test_the_play_log_counts_all_the_time_between_two_readings(self):
+        qml = ROOT / "dualscreen-overlay/usr/lib/steamos-arm/bottom-screen/qml"
+        [longest] = re.findall(r"n\.power_w\) \* Math\.min\((\d+), \(now - lastSample\)", (qml / "DashPage.qml").read_text())
+        [(apart, when)] = re.findall(r"interval: (\d+); running: ([^;]+);[^\n]*pollStateLight", (qml / "Main.qml").read_text())
+        self.assertGreater(1000 * int(longest), int(apart))
+        self.assertIn("root.gameId", when, "it would stop with the bottom screen off")
+
+    def test_a_page_asks_again_when_nothing_happens_for_long(self):
+        state = {"page": "home"}
+        tag = self.mod.CHANGES.answer(None, lambda: state)["tag"]
+        with mock.patch.object(self.mod.Changes, "WAIT_S", 0.3):
+            page, got = self.waiting(lambda: state, tag)
+            page.join(2)
+        self.assertEqual(got, [{"page": "home", "tag": tag}])
+
+    def test_a_change_while_the_answer_is_made_is_not_missed(self):
+        state = {"page": "home"}
+        tag = self.mod.CHANGES.answer(None, lambda: state)["tag"]
+
+        def read():
+            old = dict(state)
+            if state["page"] == "home":         # the AYN button, just after the page was read
+                state["page"] = "dash"
+                self.mod.CHANGES.bump()
+            return old
+
+        start = time.monotonic()
+        self.assertEqual(self.mod.CHANGES.answer(tag, read)["page"], "dash")
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_the_ayn_button_is_seen_without_looking_for_it(self):
+        pressed = threading.Semaphore(0)
+        self.mod.PANEL.set(False)
+        with mock.patch.object(self.mod.NAV, "toggle_dash", pressed.release), \
+                mock.patch.object(self.mod.time, "sleep", side_effect=time.sleep) as sleep:
+            threading.Thread(target=self.mod.watch_home_gesture, daemon=True).start()
+            time.sleep(0.5)
+            self.assertLess(len([c for c in sleep.call_args_list if c.args[0] < 0.2]), 3)
+            for _ in range(2):              # the first time there is no such file yet
+                (self.dir / "bottom-screen.dash").touch()
+                self.assertTrue(pressed.acquire(timeout=2))
+                time.sleep(0.1)
+        self.assertEqual(self.ran[-1], {"op": "set", "bottom_on": True})    # "Turn off" had put the light out
+        self.assertEqual(self.panel(), ["1", "0"])
+
+    def panel(self):
+        """What the bottom gamescope was told since the last time."""
+        told = [cmd[-1] for cmd in self.ran if isinstance(cmd, tuple) and cmd[0] == "gamescopectl"]
+        self.ran.clear()
+        return told
+
+    def at(self, now, game=5, touch=None):
+        """The game watcher's look at the panel at this second."""
+        if touch is not None:
+            self.mod.last_touch = touch
+        with mock.patch.object(self.mod.time, "monotonic", lambda: now):
+            self.mod.PANEL.idle(game)
+        return self.panel()
+
+    def touched(self, now):
+        with mock.patch.object(self.mod.time, "monotonic", lambda: now):
+            self.mod.PANEL.touched()
+
+    def test_it_stays_on_unless_asked_for(self):
+        self.assertEqual(self.at(9000, touch=100), [])
+
+    def test_it_goes_off_in_a_game_until_touched(self):
+        self.config["game_off_s"] = 30
+        flag = self.dir / "bottom-screen.off"
+        self.assertEqual(self.at(9000, game=0, touch=100), [])
+        self.assertEqual(self.at(129), [])
+        self.assertEqual(self.at(131), ["1"])
+        self.assertEqual(flag.read_text(), "gamescope-1")       # konkr-sleep reads whose it is
+        self.assertEqual(self.at(500), [])
+        self.touched(501)
+        self.assertEqual(self.panel(), ["0"])
+        self.assertFalse(flag.exists())
+        self.assertEqual(self.at(540, touch=501), ["1"])
+        self.assertEqual(self.at(560, game=0), ["0"])           # the game ended
+
+    def test_what_is_looked_at_stays_on(self):
+        self.config["game_off_s"] = 30
+        with mock.patch.object(self.mod.NAV, "page", "dash"):
+            self.assertEqual(self.at(9000, touch=100), [])
+        with mock.patch.object(self.mod.NAV, "front", "org.mozilla.firefox"):
+            self.assertEqual(self.at(9000), [])
+        self.assertEqual(self.at(9000), ["1"])
+        with mock.patch.object(self.mod.time, "monotonic", lambda: 9010.0):
+            self.mod.NAV.app_in_front("a.companion")
+        self.assertEqual(self.panel(), ["0"])
+        self.mod.NAV.front = None
+        self.assertEqual((self.at(9035), self.at(9045)), ([], ["1"]))   # 30 s from then on
+
+    def test_off_by_hand_lasts_until_touched(self):
+        with mock.patch.object(self.mod.time, "monotonic", lambda: 100.0):
+            self.mod.PANEL.set(False)
+        self.assertEqual(self.panel(), ["1"])
+        self.touched(100.2)                                     # the finger still on "Turn off"
+        self.assertEqual(self.at(200, game=0), [])
+        self.mod.NAV.app_in_front("a.companion")                # opened for a game, and closed with it
+        self.mod.NAV.app_closed("a.companion")
+        self.assertEqual(self.panel(), [])
+        self.touched(300)
+        self.assertEqual(self.ran, [("gamescopectl", "drm_sleep_internal_screen", "0"), {"op": "set", "bottom_on": True}])
+
+    def test_the_loadout_tiles_are_asked_for_when_something_moved(self):
+        moved, asked = [(1,)], []
+        with mock.patch.object(self.mod, "_hub_moved", lambda: moved[0]), \
+             mock.patch.object(self.mod, "hub", lambda *a: asked.append(a) or {"apps": [{"n": len(asked)}]}):
+            for now, move, home, n in ((1000, 1, True, 1), (1005, 1, True, 1), (1006, 1, False, 2),     # (its own page: always)
+                                       (1010, 1, True, 2), (1015, 2, True, 3), (1610, 2, True, 3), (1616, 2, True, 4)):
+                moved[0] = (move,)
+                with mock.patch.object(self.mod.time, "monotonic", lambda: now):
+                    self.assertEqual(self.mod.hub_status(home=home), {"apps": [{"n": n}]}, now)
+
+    def test_an_installer_that_died_does_not_run_for_ever(self):
+        def answer(state):
+            return lambda *_: {"apps": [{"id": "retroarch", "job": {"state": state}}]}
+        self.mod._hub_cache = (0.0, {})
+        for now, hub, seen in ((1000, "running", "running"), (1029, "failed", "running"), (1031, "failed", "failed"),
+                               (1100, "running", "failed"), (1700, "running", "running")):
+            with mock.patch.object(self.mod.time, "monotonic", lambda: now), mock.patch.object(self.mod, "hub", answer(hub)):
+                self.assertEqual(self.mod.hub_status(home=True)["apps"][0]["job"]["state"], seen, now)
+
+    def test_waking_up_leaves_it_off(self):
+        text = (ROOT / "sm8650-overlay/usr/lib/konkr/konkr-sleep").read_text()
+        func = text[text.index("gamescope_screen() {"):]
+        func = func[:func.index("\n}\n") + 3].replace("/run/user/$UID_STEAM", str(self.dir))
+        for name in ("gamescope-0", "gamescope-1"):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(str(self.dir / name))
+        (self.dir / "bottom-screen.off").write_text("gamescope-1")
+        stubs = """UID_STEAM=1000; id() { echo steamos; }; flock() { return 1; }
+timeout() { while [[ $1 != GAMESCOPE_WAYLAND_DISPLAY=* ]]; do shift; done; echo "${1#*=} $4" >&3; }
+"""
+        for to, told in (("1", ["gamescope-0 1", "gamescope-1 1"]), ("0", ["gamescope-0 0"])):
+            out = subprocess.run(["bash", "-c", f"{stubs}{func}gamescope_screen {to} 3>&1"], capture_output=True, text=True)
+            self.assertEqual((out.stdout.splitlines(), out.stderr), (told, ""))
+
+    def test_steam_is_not_searched_for_every_time(self):
+        steam = self.dir / "steam"
+        shutil.copy(shutil.which("sleep"), steam)
+        running = subprocess.Popen([steam, "60"], env={"DISPLAY": ":7"})
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        with mock.patch.object(self.mod.os, "listdir", return_value=[str(running.pid)]) as search:
+            end = time.monotonic() + 10     # its name and environment can't be read at once
+            while self.mod.steam_display() != ":7" and time.monotonic() < end:
+                time.sleep(0.01)
+            search.reset_mock()
+            self.assertEqual(self.mod.steam_display(), ":7")
+            search.assert_not_called()
+            running.kill()
+            running.wait()
+            self.assertEqual(self.mod.steam_display(), ":0")
+            search.assert_called_once()
+
+
 class LoadoutPanel(unittest.TestCase):
     """Zaviya Loadout's panel asks its engine three things all day, in games
     too. The engine only starts when it has something to do."""

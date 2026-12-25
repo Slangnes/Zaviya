@@ -5,9 +5,10 @@
 // home screen shows). The backend can send the UI to a page (AYN button,
 // swipe up from the bottom edge): it bumps nav.serial and the UI follows.
 //
-// Polling: /nav (cheap: page, app rows, bottom screen on/off) every 0.4 s so
-// the AYN button answers at once; /state (all the stats) once a second, only
-// while the dashboard is on screen.
+// /nav (page, app rows, the game in front, bottom screen on/off) is answered
+// when one of them changes, so the AYN button works at once; /state (all the
+// stats) once a second while the dashboard is on screen, every 2 s with a game
+// in front. A game on the top screen should not pay for this one.
 //
 // qml6 Main.qml -- [--shot out.png WxH [page]] api-file: save a picture of
 // the UI and quit (layout checks without the device).
@@ -34,9 +35,7 @@ Window {
     property var pinned: []
     property var web: []
     property var hub: []
-    property var recent: []
-    function pollRecent() { Ui.request("GET", "/recent", undefined, function (r) { if (r && r.games) root.recent = r.games }) }
-    function pollHub() { Ui.request("GET", "/hub", undefined, function (r) { if (r && r.apps) root.hub = r.apps }) }
+    function pollHub() { Ui.request("GET", "/hub?home", undefined, function (r) { if (r && r.apps) root.hub = r.apps }) }
     property bool bottomOn: true
     property string rowsKey: ""
     property string shotFile: ""
@@ -52,10 +51,26 @@ Window {
         if (p === "dash")
             pollState()
     }
+    // Waits at the backend until the page, the apps or the game changed, so
+    // the AYN button answers at once and nothing is asked meanwhile.
+    property string navTag: ""
+    property real gameId: 0                // the game in front on the top screen
+    readonly property bool hubBusy: hub.some(function (a) { return a.job && a.job.state === "running" })
+    onGameIdChanged: pollState()
+    property bool shown: true              // no app covers this window
+    onShownChanged: if (shown) pollState()
+    Timer { id: navRetry; interval: 1000; onTriggered: root.pollNav() }
     function pollNav() {
-        Ui.request("GET", "/nav", undefined, function (n) {
-            if (!n)
+        Ui.request("GET", navTag ? "/nav?seen=" + navTag : "/nav", undefined, function (n) {
+            if (!n || !n.tag) {
+                navRetry.restart()
                 return
+            }
+            navTag = n.tag
+            gameId = n.game || 0
+            shown = n.shown !== false
+            if (root.shotFile === "")
+                Qt.callLater(root.pollNav)
             nav = n.nav || ({})
             bottomOn = n.bottom_on !== false
             if (nav.serial !== undefined && nav.serial !== navSerial && root.shotFile === "") {
@@ -108,17 +123,16 @@ Window {
     }
     Connections {
         target: Ui
-        function onChanged() { root.pollNav(); if (root.page === "dash" || root.page === "settings" || root.page === "home") root.pollState() }
+        function onChanged() { if (root.page === "home") root.pollHub(); if (root.page === "dash" || root.page === "settings" || root.page === "home") root.pollState() }
     }
-    Timer { interval: 400; running: root.shotFile === ""; repeat: true; onTriggered: root.pollNav() }
     // One-tap app tiles on home: their install state, every few seconds.
-    Timer { interval: 4000; running: root.page === "home"; repeat: true; triggeredOnStart: true; onTriggered: root.pollHub() }
-    Timer { interval: 30000; running: root.page === "home"; repeat: true; triggeredOnStart: true; onTriggered: root.pollRecent() }
+    Timer { interval: 4000; running: root.page === "home" && (!root.gameId || root.hubBusy) && root.bottomOn; repeat: true; triggeredOnStart: true; onTriggered: root.pollHub() }
     // Home shows the toggles and the game in front: refresh those gently.
-    Timer { interval: 3000; running: root.page === "home" && root.shotFile === ""; repeat: true; onTriggered: root.pollState() }
+    // (With a game in front the 15 s one below does: battery and what plays.)
+    Timer { interval: 3000; running: root.page === "home" && !root.gameId && root.bottomOn && root.shotFile === ""; repeat: true; onTriggered: root.pollState() }
     Timer {
-        interval: 1000
-        running: (root.page === "dash" || root.page === "skins") && root.shotFile === ""
+        interval: root.gameId ? 2000 : 1000
+        running: (root.page === "dash" || root.page === "skins") && root.bottomOn && root.shotFile === ""
         repeat: true
         onTriggered: root.pollState()
     }
@@ -177,7 +191,6 @@ Window {
             root.pollNav()
             root.pollState()
             root.pollHub()
-            root.pollRecent()
         })
     }
 
@@ -259,7 +272,8 @@ Window {
             id: clock
             property date now: new Date()
         }
-        Timer { interval: 15000; running: true; repeat: true; triggeredOnStart: true; onTriggered: { clock.now = new Date(); if (root.page !== "dash") root.pollStateLight() } }
+        // (also with the screen off in a game: the play log counts its energy from these)
+        Timer { interval: 15000; running: root.bottomOn || root.gameId !== 0; repeat: true; triggeredOnStart: true; onTriggered: { clock.now = new Date(); if (root.page !== "dash" || !root.bottomOn) root.pollStateLight() } }
 
         Item {
             id: pages
@@ -276,7 +290,6 @@ Window {
                 pinned: root.pinned
                 web: root.web
                 hub: root.hub
-                recent: root.recent
                 onOpen: function (p) { root.go(p) }
             }
             DashPage {
@@ -329,10 +342,14 @@ Window {
     // Bottom screen switched off: black, and the first touch turns it on.
     Rectangle {
         anchors.fill: parent
-        visible: !root.bottomOn
+        visible: !root.bottomOn || wakeHold.running
         color: "black"
+        // the finger that woke the panel is still down for a moment
+        Timer { id: wakeHold; interval: 400 }
+        Connections { target: root; function onBottomOnChanged() { if (root.bottomOn) wakeHold.restart() } }
         z: 200
-        TapHandler { onTapped: Ui.post("/brightness", { bottom_on: true }) }
+        // (a MouseArea, so the tap doesn't also open the tile underneath)
+        MouseArea { anchors.fill: parent; onClicked: Ui.post("/brightness", { bottom_on: true }) }
     }
     // ------------------------------------------------------ app cover --
     // While a launched app starts, its icon and name instead of a frozen

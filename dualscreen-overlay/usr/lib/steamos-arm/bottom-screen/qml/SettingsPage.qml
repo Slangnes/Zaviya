@@ -150,6 +150,17 @@ Flickable {
             }
         }
         Row {
+            title: "Turn off in games"
+            help: "With a game running, after this long without a touch: cooler, and the battery lasts longer. A touch or the AYN button brings it back. An app here or the dashboard keeps it on."
+            Seg {
+                Layout.fillWidth: true
+                options: [[0, "Never"], [30, "30 s"], [120, "2 min"], [600, "10 min"]]
+                current: sp.cfg.game_off_s !== undefined ? sp.cfg.game_off_s : 0
+                fontSize: 24
+                onPicked: function (v) { Ui.setting("game_off_s", v) }
+            }
+        }
+        Row {
             title: "Bottom screen"
             help: "Off until you touch it again. Turning it off in Desktop Mode works too."
             Btn {

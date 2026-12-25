@@ -48,6 +48,8 @@ gamescope_screen() {  # 1 = panel off (DPMS, not just backlight), 0 = on
     [[ -S $sock && $name != *.lock ]] || continue
     # A dead compositor leaves its socket behind; only a live one holds the lock.
     flock -n "$sock.lock" true 2>/dev/null && continue
+    # Switched off by its own setting (dashboard): waking up leaves it off.
+    [[ $1 == 0 && "$(cat "/run/user/$UID_STEAM/bottom-screen.off" 2>/dev/null)" == "$name" ]] && continue
     timeout 3 runuser -u "$(id -nu "$UID_STEAM")" -- env XDG_RUNTIME_DIR=/run/user/$UID_STEAM \
       GAMESCOPE_WAYLAND_DISPLAY="$name" gamescopectl drm_sleep_internal_screen "$1" >/dev/null 2>&1
   done
