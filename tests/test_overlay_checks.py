@@ -241,6 +241,25 @@ class ShellAndPythonSyntax(unittest.TestCase):
         self.assertEqual(problems, [])
 
 
+class KernelCommandLine(unittest.TestCase):
+    SOC_ENV = ROOT / "external-and-mods/kernel-sm8550/soc.env"
+
+    def flags(self, **env):
+        return subprocess.run(["bash", "-c", 'source "$0"; echo "$CMDLINE_SOC"', str(self.SOC_ENV)], check=True,
+                              capture_output=True, text=True, env={"PATH": os.environ["PATH"], **env}).stdout.split()
+
+    def test_the_sm8550_image_starts_its_kernel_with_that_kernels_flags(self):
+        default = re.compile(r"\$\{SM8550_KERNEL:-(\w+)\}")
+        builder = default.search(read(ROOT / "make-steamos-sm8650.sh")).group(1)
+        self.assertEqual(default.search(read(self.SOC_ENV)).group(1), builder)
+        self.assertEqual(builder, "rocknix")            # the one scripts/release-images.sh hands over
+        self.assertEqual(self.flags(), self.flags(SM8550_KERNEL=builder))
+        self.assertIn("fw_devlink.sync_state=timeout", self.flags(SM8550_KERNEL="rocknix"))
+        for flag in ("clk_ignore_unused", "pd_ignore_unused"):
+            self.assertNotIn(flag, self.flags(SM8550_KERNEL="rocknix"))
+        self.assertIn("clk_ignore_unused", self.flags(SM8550_KERNEL="prebuilt"))
+
+
 class DataFilesParse(unittest.TestCase):
     def test_toml(self):
         if tomllib is None:
