@@ -23,7 +23,8 @@ It also installs the plugins the image bundles in /usr/share/steamos-arm/
 decky-plugins, which updates can't put in the home folder themselves
 (updaters before 1.4 only carry two plugin folders). Each bundled version
 is installed once: a plugin removed in Decky stays removed until a newer one
-comes with an update.
+comes with an update. Zaviya Loadout, which the image build puts in the home
+folder, is only brought up to date where it is still installed.
 """
 import glob
 import json
@@ -46,6 +47,7 @@ UNIT_DROPIN_DIRS = [
 EM_X86_64, EM_AARCH64 = 0x3E, 0xB7
 PLUGINS = "/home/steamos/homebrew/plugins"
 BUNDLED = "/usr/share/steamos-arm/decky-plugins"
+LOADOUT = "/usr/share/steamos-odin/decky-plugins/loadout"
 STATE = "/var/lib/steamos-arm/bundled-plugins.json"
 
 FIXES = [
@@ -128,6 +130,15 @@ def repair_loader():
     return changed
 
 
+def old_names(src):
+    """The folders of this plugin's earlier names (its "replaces" file)."""
+    try:
+        with open(os.path.join(src, "replaces"), encoding="utf-8") as fh:
+            return [name for name in fh.read().split() if "/" not in name]
+    except OSError:
+        return []
+
+
 def install_bundled():
     try:
         with open(STATE, encoding="utf-8") as fh:
@@ -135,7 +146,11 @@ def install_bundled():
     except (OSError, ValueError):
         done = {}
     installed = []
-    for src in sorted(glob.glob(f"{BUNDLED}/*/")):
+    sources = sorted(glob.glob(f"{BUNDLED}/*/"))
+    if os.path.isdir(LOADOUT) and any(
+            os.path.isdir(os.path.join(PLUGINS, name)) for name in ["loadout", *old_names(LOADOUT)]):
+        sources.append(LOADOUT)
+    for src in sources:
         name = os.path.basename(src.rstrip("/"))
         want = version(src)
         dst = os.path.join(PLUGINS, name)
@@ -149,6 +164,8 @@ def install_bundled():
             shutil.rmtree(dst, ignore_errors=True)
             os.replace(tmp, dst)
             installed.append(f"{name} {want}")
+        for old in old_names(src):
+            shutil.rmtree(os.path.join(PLUGINS, old), ignore_errors=True)
         done[name] = want
     if done:
         os.makedirs(os.path.dirname(STATE), exist_ok=True)

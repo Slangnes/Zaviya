@@ -75,6 +75,7 @@ Item {
                                 scale: Math.min(frame.width / frame.full, frame.height / Math.max(1, height))
                                 transformOrigin: Item.TopLeft
                                 x: (frame.width - width * scale) / 2
+                                active: sp.visible       // (hidden previews would keep drawing)
                                 source: cell.modelData.url + "?" + sp.generation
                                 onLoaded: item.dash = sp.dash
                             }

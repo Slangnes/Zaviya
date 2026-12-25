@@ -3,10 +3,10 @@
 
   panel-modes              one line per connected DSI/eDP connector:
                            <name> <W>x<H> <orientation> <rate> [<rate> ...]
-  panel-modes --max NAME   highest rate NAME lists at its preferred size
-  panel-modes --rates NAME the rates NAME lists at its preferred size, comma
-                           separated (what Steam's refresh and frame limit
-                           lists are built from)
+  panel-modes --max NAME   highest rate to use for NAME at its preferred size
+  panel-modes --rates NAME the rates to use for NAME at its preferred size,
+                           comma separated (what Steam's refresh and frame
+                           limit lists are built from)
   panel-modes --json       the same as JSON
 
 <orientation> is the connector's "panel orientation" property (set from the
@@ -15,6 +15,11 @@ DT panel `rotation`): normal, upside-down, left-up, right-up, or none.
 The DSI panels on these handhelds have no EDID, and /sys/class/drm/*/modes
 only lists sizes, so this reads the mode list through libdrm. gamescope
 builds its refresh table from the same list (see our DRMBackend patch).
+
+AYN Thor: 60 Hz only, until "120 Hz screen" is switched on in Zaviya Control
+(the file /var/lib/konkrd/high-refresh). AYN's own system starts at 60 Hz too.
+Left alone, gamescope picks the fastest rate, and light games render twice the
+frames for it and run the Thor hot.
 """
 from __future__ import annotations
 
@@ -72,6 +77,20 @@ TYPES = {14: "eDP", 16: "DSI"}
 ORIENTATION = {0: "normal", 1: "upside-down", 2: "left-up", 3: "right-up"}
 CONNECTED = 1
 MODE_TYPE_PREFERRED = 1 << 3
+COMPATIBLE = "/sys/firmware/devicetree/base/compatible"
+HIGH_REFRESH = "/var/lib/konkrd/high-refresh"
+
+
+def allowed(rates: list[int]) -> list[int]:
+    """The rates to use, of those a panel lists (see the top of this file)."""
+    try:
+        with open(COMPATIBLE, encoding="utf-8") as fh:
+            thor = "ayn,thor" in fh.read().split("\0")      # not ayn,thor-lite
+    except OSError:
+        thor = False
+    if thor and not os.path.exists(HIGH_REFRESH):
+        return [r for r in rates if r <= 60] or rates
+    return rates
 
 
 def orientation(drm, fd: int, c: Connector) -> str:
@@ -115,7 +134,7 @@ def panels() -> list[tuple[str, int, int, str, list[int]]]:
                     rates = sorted({m.vrefresh for m in modes
                                     if (m.hdisplay, m.vdisplay) == (pref.hdisplay, pref.vdisplay)})
                     out.append((f"{kind}-{c.connector_type_id}", pref.hdisplay, pref.vdisplay,
-                                orientation(drm, fd, c), rates))
+                                orientation(drm, fd, c), allowed(rates)))
                 drm.drmModeFreeConnector(conn)
             drm.drmModeFreeResources(res)
         finally:

@@ -23,7 +23,7 @@ source_devices:
     evdev:
       phys_path: rsinput-gamepad/input0
       handler: event*
-    capability_map_id: ayn_mcu
+    capability_map_id: ayn_thor_mcu
     passthrough: false
   # Thor: the AYN key on the side (KEY_F24) is its own gpio-keys device.
   - group: gamepad
@@ -32,7 +32,7 @@ source_devices:
       # name only: the gpio-keys driver reports phys "gpio-keys/input0" for every
       # instance, so the old "gpio-keys-ayn/input0" could not match
       handler: event*
-    capability_map_id: ayn_mcu
+    capability_map_id: ayn_thor_mcu
   # Gyro / accel (with the gyro kernel): qcom-imu-pad.service runs
   # qcom-sdl-pad --motion-only, a DualSense over uhid named "AYN Odin2 IMU"
   # (same name on the Thor) with idle buttons and sticks, so only its motion

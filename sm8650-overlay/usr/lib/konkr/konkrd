@@ -9,6 +9,8 @@ handheld and wires up the extra buttons:
            LMh throttles CPU/GPU. konkrd runs a real temperature curve.
   profiles silent / balanced / turbo: fan curve, GPU floor/ceiling, how hard
            game threads are boosted. Cycled by the Performance button.
+  heat     AYN Thor: the CPU's top clock steps are left to Turbo, and the
+           ceilings come down while the chip stays hot.
   games    threads of Steam-launched games (descendants of `reaper
            SteamLaunch`) are kept off the Cortex-A520 little cores and get a
            uclamp.min boost so schedutil ramps the big cores immediately —
@@ -26,6 +28,7 @@ from __future__ import annotations
 import configparser
 import ctypes
 import errno
+import functools
 import glob
 import json
 import os
@@ -60,6 +63,19 @@ FAN_CURVES = {
     "balanced": [(55, 51), (72, 77), (78, 102), (84, 153), (90, 204), (96, 255)],
     "turbo":    [(45, 51), (66, 77), (74, 102), (80, 153), (85, 204), (90, 255)],
 }
+# AYN Thor: the curves above start too late for it. At 65 °C Balanced gave
+# 26 % where AYN's own automatic mode is at 45 %: 20 % up to 45 °C, 45 % at 65,
+# 70 % at 85 and 100 % at 105, on the mean of all CPU sensors (firmware
+# 1.0.0.492). Balanced starts on the same line and stays on or above it, and
+# konkrd follows the three hottest sensors, which are never below that mean, so
+# this always moves at least as much air as AYN's. Measured on a Thor with the
+# GPU flat out, 60 % cooled as well as 100 % and 40 % ran 4 °C hotter
+# (github.com/lucker6/ayn-thor-gki, FINDINGS.md): hence no rush past 60 %.
+THOR_FAN_CURVES = {
+    "silent":   [(50, 51), (65, 77), (75, 115), (85, 166), (95, 255)],
+    "balanced": [(45, 51), (65, 115), (80, 166), (92, 255)],
+    "turbo":    [(40, 64), (55, 115), (65, 153), (80, 204), (90, 255)],
+}
 # fraction of the GPU OPP range: (floor, ceiling)
 GPU_RANGE = {"silent": (0.0, 0.75), "balanced": (0.0, 1.0), "turbo": (0.35, 1.0)}
 # per-thread uclamp.min for game threads (0..1024)
@@ -69,7 +85,7 @@ GAME_UCLAMP = {"silent": 0, "balanced": 256, "turbo": 512}
 # Xwayland were measured on cpu1 — which makes every menu feel laggy.
 # Android keeps the foreground app on big cores; do the same.
 UI_COMMS = {"gamescope-wl", "Xwayland", "steam", "steamwebhelper",
-            "gamescopereaper", "mangoapp", "inputplumber",
+            "gamescopereaper", "mangoapp",
             # Desktop Mode: same problem, compositor + shell on the A520s
             "kwin_wayland", "kwin_x11", "plasmashell", "krunner",
             "konsole", "dolphin", "plasma-discover", "systemsettings",
@@ -146,12 +162,24 @@ def save_state(st: dict) -> None:
     os.replace(tmp, STATE)
 
 
+@functools.lru_cache(maxsize=1)
+def is_thor() -> bool:
+    """AYN Thor (8 Gen 2). Whole entries only: the Thor Lite, an 865, is
+    ayn,thor-lite."""
+    return "ayn,thor" in rd("/sys/firmware/devicetree/base/compatible").split("\0")
+
+
+def builtin_curves() -> dict:
+    return THOR_FAN_CURVES if is_thor() else FAN_CURVES
+
+
 def load_conf() -> configparser.ConfigParser:
     cp = configparser.ConfigParser()
     cp.read_dict({
         "buttons": {"F13": "rgb-next", "F14": "profile-next", "F15": "none"},
         "fan": {"enabled": "yes", "min_pwm": "0", "failsafe_pwm": "180"},
         "games": {"boost": "yes", "avoid_little_cores": "yes"},
+        "heat": {"limit": "yes"},
         "controller": {"mode": "default"},
     })
     cp.read(CONF)
@@ -188,36 +216,56 @@ def soc_temp_c() -> float:
     return hottest
 
 
-def curve_temp_c() -> tuple[float, float]:
-    """(what the fan curve follows, the hottest zone), °C. The curve follows
-    the mean of the three hottest CPU/GPU zones: one core alone runs several
-    degrees over the rest and jumps with every burst, which kept the fan
-    hunting and loud. The single hottest still drives the safety rules."""
-    temps = []
-    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
-        t = rd(f"{z}/type")
-        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
-            continue
+_SOC_ZONES: list[tuple[str, str]] | None = None
+
+
+def _soc_zones() -> list[tuple[str, str]]:
+    global _SOC_ZONES
+    if _SOC_ZONES is None:
+        zones = []
+        for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+            t = rd(f"{z}/type")
+            if t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t:
+                zones.append((f"{z}/temp", t))
+        _SOC_ZONES = zones
+    return _SOC_ZONES
+
+
+def zone_temps() -> list[tuple[str, float]]:
+    """(name, °C) of every CPU/GPU sensor with a believable reading."""
+    out = []
+    for p, t in _soc_zones():
         try:
-            value = int(rd(f"{z}/temp")) / 1000.0
+            value = int(rd(p)) / 1000.0
         except ValueError:
             continue
         if -20 <= value <= 150:
-            temps.append(value)
+            out.append((t, value))
+    return out
+
+
+def hot_mean(temps: list[float]) -> float:
+    """Mean of the three hottest: one core alone runs several degrees over the
+    rest and jumps with every burst."""
+    top = sorted(temps, reverse=True)[:3]
+    return sum(top) / len(top)
+
+
+def curve_temp_c(zones: list[tuple[str, float]]) -> tuple[float, float]:
+    """(what the fan curve follows, the hottest zone), °C. Following the
+    single hottest kept the fan hunting and loud; it still drives the safety
+    rules."""
+    temps = [c for _, c in zones]
     if not temps:
         raise RuntimeError("no valid CPU/GPU temperature sensor")
-    top = sorted(temps, reverse=True)[:3]
-    return sum(top) / len(top), top[0]
+    return hot_mean(temps), max(temps)
 
 
 def hottest_zone() -> str:
     best, name = -1.0, "?"
-    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
-        t = rd(f"{z}/type")
-        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
-            continue
+    for p, t in _soc_zones():
         try:
-            v = int(rd(f"{z}/temp", "0")) / 1000.0
+            v = int(rd(p, "0")) / 1000.0
         except ValueError:
             continue
         if v > best:
@@ -338,7 +386,7 @@ def custom_curve(points) -> list | None:
 
 def fan_curve(name: str, curves: dict) -> list | None:
     if name in FAN_CURVES:
-        return FAN_CURVES[name]
+        return builtin_curves()[name]
     return custom_curve(curves.get(name) or []) if name else None
 
 
@@ -361,7 +409,7 @@ class Fan:
         elif self.dir is None:
             log("fan: no fan hwmon found")
 
-    def tick(self, profile: str, fan: dict | None = None, standby: bool = False) -> None:
+    def tick(self, profile: str, zones: list, fan: dict | None = None, standby: bool = False) -> None:
         if not self.enabled:
             return
         fan = fan or {}
@@ -372,7 +420,7 @@ class Fan:
             self.settle_until = time.monotonic() + RESUME_SETTLE_S
         self.slept = slept
         try:
-            follow, raw = curve_temp_c()
+            follow, raw = curve_temp_c(zones)
         except RuntimeError:
             wr(f"{self.dir}/pwm1", 255)
             self.cur = 255
@@ -411,7 +459,7 @@ class Fan:
         # a game's own curve or one picked in Zaviya Control, else the
         # profile's; boost wins over both
         name = "turbo" if fan.get("boost") else fan.get("curve") or profile
-        curve = fan_curve(name, fan.get("curves") or {}) or FAN_CURVES[profile]
+        curve = fan_curve(name, fan.get("curves") or {}) or builtin_curves()[profile]
         smoothing, up, down = FAN_REACTION.get(fan.get("reaction"), FAN_REACTION["calm"])
         stop_below = int(fan.get("stop_below") or 0)
         # plugged in, the fan may keep a speed of its own (the charger heats
@@ -486,16 +534,15 @@ def is_sm8550() -> bool:
         return False
 
 
-def apply_gpu(profile: str) -> None:
+def apply_gpu(lo: float, hi: float) -> int | None:
+    """GPU floor and ceiling, as shares of its list of clocks. Returns the
+    ceiling in Hz."""
     d = gpu_devfreq()
-    if not d:
-        return
-    freqs = sorted(int(f) for f in rd(f"{d}/available_frequencies").split() if f.isdigit())
+    freqs = sorted(int(f) for f in rd(f"{d}/available_frequencies").split() if f.isdigit()) if d else []
     if not freqs:
-        return
-    lo, hi = GPU_RANGE[profile]
+        return None
     fmin = freqs[int(lo * (len(freqs) - 1))]
-    fmax = freqs[int(round(hi * (len(freqs) - 1)))]
+    fmax = max(fmin, freqs[int(round(hi * (len(freqs) - 1)))])
     # order matters: never set min above the current max
     wr(f"{d}/max_freq", freqs[-1])
     wr(f"{d}/min_freq", fmin)
@@ -504,6 +551,7 @@ def apply_gpu(profile: str) -> None:
     # 20% of the 1% lows (measured on an RP6), so it keeps the default there.
     if not is_sm8550():
         wr(f"{d}/polling_interval", 16)
+    return fmax
 
 
 def fanless() -> bool:
@@ -529,8 +577,47 @@ def apply_cpu(profile: str) -> None:
         if gov in govs:
             wr(f"{pol}/scaling_governor", gov)
         if gov == "schedutil":
-            wr(f"{pol}/schedutil/rate_limit_us", 500)
-        wr(f"{pol}/scaling_max_freq", rd(f"{pol}/cpuinfo_max_freq"))
+            wr(f"{pol}/schedutil/rate_limit_us", 2000)
+
+
+# Highest CPU clocks per profile on the AYN Thor, kHz: policy3 is the four
+# middle cores, policy7 the one Cortex-X3. A thread that never sleeps (x86
+# emulation, a game loop that busy-waits) sits at the ceiling however light
+# the game is. Measured on a Thor (FINDINGS.md, as above), the middle cores'
+# steps above 2.32 GHz give 16 % more work for 41 % more power, and Thorch
+# ships Balanced's pair as its default. Silent stops at the last steps that
+# don't ask for faster memory. Turbo keeps every step.
+THOR_CPU_MAX = {
+    "silent":   {"policy3": 1785600, "policy7": 1843200},
+    "balanced": {"policy3": 2323200, "policy7": 2476800},
+    "turbo":    {},
+}
+
+
+def cpu_ceilings(profile: str, tdp: dict[str, int], frac: float | None) -> dict[str, int]:
+    """{cpufreq policy: kHz}: the lowest of the cluster's top clock, Steam's
+    TDP limit, the profile's ceiling and the running game's own limit (a share
+    of the top clock).
+
+    Worked out here and written once. The kernel applies a new
+    scaling_max_freq a moment after the write, so reading one back to combine
+    it with the next limit could return the old value, and a game's CPU limit
+    then undid the TDP's."""
+    out = {}
+    for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
+        top = rd(f"{pol}/cpuinfo_max_freq")
+        if not top.isdigit():
+            continue
+        caps = [int(top)]
+        if tdp.get(pol):
+            caps.append(tdp[pol])
+        if is_thor():
+            caps.append(THOR_CPU_MAX[profile].get(os.path.basename(pol), caps[0]))
+        freqs = sorted(int(f) for f in rd(f"{pol}/scaling_available_frequencies").split() if f.isdigit())
+        if frac and freqs:
+            caps.append(max([f for f in freqs if f <= freqs[-1] * frac] or freqs[:1]))
+        out[pol] = min(caps)
+    return out
 
 
 def big_cpus() -> set[int]:
@@ -575,28 +662,188 @@ def game_cores(value) -> set[int] | None:
     return None
 
 
-def cap_cpu(frac: float) -> None:
-    """Every cluster to at most frac of its top clock (never raises a cap
-    that is already lower, such as Steam's TDP limit)."""
-    for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
-        freqs = sorted(int(f) for f in rd(f"{pol}/scaling_available_frequencies").split() if f.isdigit())
-        if not freqs:
-            continue
-        want = max([f for f in freqs if f <= freqs[-1] * frac] or freqs[:1])
-        cur = int(rd(f"{pol}/scaling_max_freq", str(freqs[-1])) or freqs[-1])
-        wr(f"{pol}/scaling_max_freq", min(cur, want))
+# ---------------------------------------------------------- heat limit ----
+# The fan can't carry away what the Thor can draw: CPU and GPU together, 12 to
+# 14 W, overheated it at any fan speed (measured, as above). And nothing slows
+# its CPU as it warms up: the sensors have trip points at 90 and 95 °C, but no
+# cooling device is bound to them (only the GPU's are, at 85 °C), so the clocks
+# stayed up until the chip's own protection stepped in. konkrd lowers the
+# ceilings a step at a time while the CPU or GPU side stays above the profile's
+# temperature, and gives them back once it has cooled. "limit = no" under
+# [heat] in /etc/konkrd.conf turns it off.
+HEAT_TARGET_C = {"silent": 68, "balanced": 76, "turbo": 88}
+# Two averages of the temperature, over about 4 and 25 s: a loading screen
+# heats the chip for a few seconds and the handheld hardly at all, so a step
+# down needs both over the target. Far over it the short one is enough.
+HEAT_FAST, HEAT_SLOW = 0.75, 0.96
+HEAT_FAR_C = 8                  # two steps at once this far over the target
+HEAT_DOWN_S, HEAT_UP_S = 4.0, 8.0
+# Giving clocks back: all of them HEAT_COLD_C below the target, a step at a
+# time from HEAT_BACK_C below, and closer than that one step after a minute.
+# One step can be enough to be over the target again. That step is left alone
+# then, and each time the next try waits twice as long, so a game settles
+# instead of getting faster and slower every minute. A step that stays cool for
+# a minute holds: what comes after it is a new scene, not a failed try.
+HEAT_COLD_C, HEAT_BACK_C, HEAT_NEAR_C = 20, 10, 3
+HEAT_TRY_S, HEAT_TRY_MAX_S = 60.0, 960.0
+# CPU steps, kHz: (policy3, policy7). The X3 takes nearly twice the middle
+# cores' energy for the same work (measured, as above), so it comes down first
+# and furthest.
+HEAT_CPU_STEPS = (
+    (2803200, 2956800), (2592000, 2726400), (2323200, 2476800), (2188800, 2342400),
+    (2054400, 2092800), (1920000, 1977600), (1785600, 1843200), (1651200, 1593600),
+    (1536000, 1478400),
+)
+# Balanced and Turbo stop at 2.05/2.09 GHz: the next two steps would take 12 %
+# more speed for about 0.4 W, and the GPU's save far more. Only a chip that is
+# HEAT_FAR_C over the target even so goes on down.
+HEAT_CPU_LAST = {"silent": 9, "balanced": 5, "turbo": 5}
+HEAT_GPU_LAST_HZ = 400_000_000   # 401 MHz: the most frames per watt
 
 
-def cap_gpu(lo: float, hi: float) -> None:
-    d = gpu_devfreq()
-    freqs = sorted(int(f) for f in rd(f"{d}/available_frequencies").split() if f.isdigit()) if d else []
-    if not freqs:
-        return
-    fmin = freqs[int(lo * (len(freqs) - 1))]
-    fmax = max(fmin, freqs[int(round(hi * (len(freqs) - 1)))])
-    wr(f"{d}/max_freq", freqs[-1])
-    wr(f"{d}/min_freq", fmin)
-    wr(f"{d}/max_freq", fmax)
+class HeatLimit:
+    """Writes the clock ceilings: what the profile, Steam and the game allow,
+    lowered further while the chip is hot (Thor only)."""
+
+    def __init__(self, conf):
+        self.enabled = is_thor() and conf.getboolean("heat", "limit")
+        self.base: dict[str, dict[str, int]] = {"cpu": {}, "gpu": {}}   # sysfs file -> ceiling
+        self.ladder: dict[str, list[dict[str, int]]] = {"cpu": [{}], "gpu": [{}]}
+        self.step = {"cpu": 0, "gpu": 0}
+        self.profile = ""
+        self.forget()
+
+    def forget(self) -> None:
+        self.fast: dict[str, float] = {}
+        self.slow: dict[str, float] = {}
+        self.next_move = {"cpu": 0.0, "gpu": 0.0}
+        self.under_since: dict[str, float] = {}      # how long it has been cool enough for a try
+        self.raised: dict[str, float] = {}           # when a step was given back that has yet to hold
+        self.start_over()
+
+    def start_over(self) -> None:
+        self.wait = {"cpu": HEAT_TRY_S, "gpu": HEAT_TRY_S}
+        self.failed = {"cpu": -1, "gpu": -1}         # the step that was too much, the last time it was tried
+
+    def set_base(self, profile: str, cpu: dict[str, int], gpu: str | None, gpu_max: int | None) -> None:
+        """New ceilings from the profile, written with the limit still on.
+        Another profile starts over without one: whoever picks Turbo wants it
+        now, and the limit is back within seconds if the chip is too hot.
+        gpu, gpu_max: the devfreq directory and the ceiling it has now, None
+        to leave the GPU alone (a clock held by hand in Steam)."""
+        if profile != self.profile:
+            self.profile = profile
+            self.step = {"cpu": 0, "gpu": 0}
+        self.start_over()
+        self.base["cpu"] = {f"{pol}/scaling_max_freq": khz for pol, khz in cpu.items()}
+        by_name = {os.path.basename(pol): f"{pol}/scaling_max_freq" for pol in cpu}
+        self.ladder["cpu"] = [{}] + [{by_name[n]: khz for n, khz in zip(("policy3", "policy7"), pair) if n in by_name}
+                                     for pair in HEAT_CPU_STEPS]
+        self.base["gpu"] = {f"{gpu}/max_freq": gpu_max} if gpu and gpu_max else {}
+        freqs = sorted((int(f) for f in rd(f"{gpu}/available_frequencies").split() if f.isdigit()), reverse=True)
+        self.ladder["gpu"] = [{}] + [{f"{gpu}/max_freq": f} for f in freqs if f >= HEAT_GPU_LAST_HZ]
+        for side in self.step:
+            self.step[side] = min(self.step[side], len(self.ladder[side]) - 1)
+        self.write("cpu")
+        if self.step["gpu"]:
+            self.write("gpu")
+
+    def ceilings(self, side: str, step: int) -> dict[str, int]:
+        limit = self.ladder[side][step]
+        return {f: min(v, limit.get(f, v)) for f, v in self.base[side].items()}
+
+    def write(self, side: str) -> None:
+        for path, value in self.ceilings(side, self.step[side]).items():
+            wr(path, value)
+
+    def move(self, side: str, way: int, last: int) -> bool:
+        """To the next step down (way 1) or up (-1) that changes a ceiling."""
+        now = self.ceilings(side, self.step[side])
+        step = self.step[side] + way
+        while step >= 0 and (way < 0 or step <= last):
+            new = self.ceilings(side, step)
+            if new != now:
+                self.step[side] = 0 if new == self.base[side] else step
+                self.write(side)
+                return True
+            step += way
+        return False
+
+    def tick(self, profile: str, zones: list[tuple[str, float]], standby: bool = False) -> None:
+        if not self.enabled:
+            return
+        if standby or not zones:
+            self.forget()                 # konkr-standby holds the clocks down
+            return
+        for side in ("cpu", "gpu"):
+            temps = [c for name, c in zones if name.startswith("cpu") == (side == "cpu")]
+            if temps and self.base[side] and self.adjust(side, hot_mean(temps), HEAT_TARGET_C[profile],
+                                                         HEAT_CPU_LAST[profile]):
+                clocks = "/".join(str(v // (1000 if side == "cpu" else 1_000_000))
+                                  for _, v in sorted(self.ceilings(side, self.step[side]).items()))
+                log(f"heat: {side} {self.fast[side]:.0f} C, ceiling {clocks} MHz"
+                    f"{'' if self.step[side] else ' (no limit)'}")
+
+    def adjust(self, side: str, temp: float, target: float, cpu_last: int) -> bool:
+        """One second's decision for one side. True if its ceilings changed."""
+        now = time.monotonic()
+        fast = self.fast[side] = HEAT_FAST * self.fast.get(side, temp) + (1 - HEAT_FAST) * temp
+        slow = self.slow[side] = HEAT_SLOW * self.slow.get(side, temp) + (1 - HEAT_SLOW) * temp
+        if max(fast, slow) < target - HEAT_NEAR_C:
+            self.under_since.setdefault(side, now)
+        else:
+            self.under_since.pop(side, None)
+        if side in self.raised and now - self.under_since.get(side, now) >= HEAT_TRY_S:
+            del self.raised[side]                    # it holds
+            if self.step[side] <= self.failed[side]:
+                self.wait[side], self.failed[side] = HEAT_TRY_S, -1
+        if now < self.next_move[side]:
+            return False
+        far = fast > target + HEAT_FAR_C
+        if far or min(fast, slow) > target:
+            last = cpu_last if side == "cpu" and not far else len(self.ladder[side]) - 1
+            was = self.step[side]
+            if not self.move(side, 1, last):
+                return False
+            if far:
+                self.move(side, 1, last)
+            self.next_move[side] = now + HEAT_DOWN_S
+            if side in self.raised and now - self.raised.pop(side) < HEAT_TRY_MAX_S:
+                self.wait[side], self.failed[side] = min(2 * self.wait[side], HEAT_TRY_MAX_S), was
+            return True
+        if not self.step[side]:
+            return False
+        if max(fast, slow) < target - HEAT_COLD_C:
+            self.step[side] = 0
+            self.write(side)
+            return True
+        quick = max(fast, slow) < target - HEAT_BACK_C and self.step[side] - 1 > self.failed[side]
+        if quick or now - self.under_since.get(side, now) >= self.wait[side]:
+            self.next_move[side] = now + HEAT_UP_S
+            self.raised[side] = self.under_since[side] = now
+            return self.move(side, -1, 0)
+        return False
+
+
+PROFILES_FILE = "/run/konkr/profiles.json"
+
+
+def publish_profiles(heat: bool) -> None:
+    """What the profiles do on this device, for Zaviya Control: the fan
+    curves in percent, the CPU ceilings (MHz) and the temperatures the heat
+    limit holds."""
+    info = {"curves": {n: [[t, round(pwm / 2.55)] for t, pwm in c] for n, c in builtin_curves().items()}}
+    if is_thor():
+        info["cpu_mhz"] = {p: max(caps.values()) // 1000 for p, caps in THOR_CPU_MAX.items() if caps}
+    if heat:
+        info["heat_c"] = HEAT_TARGET_C
+    try:
+        os.makedirs(os.path.dirname(PROFILES_FILE), exist_ok=True)
+        with open(PROFILES_FILE + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(info, fh)
+        os.replace(PROFILES_FILE + ".tmp", PROFILES_FILE)
+    except OSError as exc:
+        log(f"{PROFILES_FILE}: {exc}")
 
 
 # ---------------------------------------------------------- game boost ----
@@ -688,6 +935,9 @@ class GameBoost:
         self.enabled = conf.getboolean("games", "boost")
         self.avoid_little = conf.getboolean("games", "avoid_little_cores")
         self.big = big_cpus()
+        # Keep UI threads off the prime core (cpu7 on SM8550) so idle menus
+        # do not hold the prime core at 2.96 GHz / 80+ C; games still get all big cores.
+        self.ui_big = (self.big - {max(self.big)}) if len(self.big) >= 5 else self.big
         self.done: dict[int, tuple] = {}  # tid → what was applied
         self.perf: dict = {}              # the running game's own settings
 
@@ -710,7 +960,7 @@ class GameBoost:
             else:
                 io = IO_UI
             game = pid in games_set
-            mask = (cores if game and cores else self.big if self.avoid_little and self.big else None)
+            mask = (cores if game and cores else (self.big if game else self.ui_big) if self.avoid_little and self.big else None)
             want = (val, frozenset(mask or ()), nice if game else None)
             for t in glob.glob(f"/proc/{pid}/task/*"):
                 tid = int(os.path.basename(t))
@@ -855,8 +1105,8 @@ def stick_leds() -> list[str]:
 
 
 def battery() -> tuple[int, str]:
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") == "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") == "Battery" and rd(f"{b}/scope", "System") != "Device":
             try:
                 return int(rd(f"{b}/capacity", "0")), rd(f"{b}/status")
             except ValueError:
@@ -1267,7 +1517,7 @@ class TouchBoost:
         self.fds: dict[int, str] = {}
         self.last_scan = 0.0
         self.last_touch = 0.0
-        self.active = False
+        self.active = True                # the first tick lowers floors left by a killed konkrd
         big = big_cpus()
         self.floors: dict[str, int] = {}
         for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
@@ -1314,6 +1564,10 @@ class TouchBoost:
 
     def tick(self, standby: bool) -> None:
         want = not standby and time.monotonic() - self.last_touch < TOUCH_BOOST_HOLD_S
+        # A DS or 3DS game is played by touch: the boost is for Steam's menus
+        # and would hold five cores at 1.8 GHz for as long as one is played.
+        if is_thor() and CURRENT_APPID:
+            want = False
         if want == self.active:
             return
         self.active = want
@@ -1454,7 +1708,7 @@ class MenuClicks(threading.Thread):
     def watch(self, path: str) -> None:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         try:
-            prev_buttons, stick_dir = 0, None
+            prev_buttons, stick_dir, prev_stick = 0, None, b""
             while True:
                 r, _, _ = select.select([fd], [], [], 5.0)
                 if not r:
@@ -1464,6 +1718,10 @@ class MenuClicks(threading.Thread):
                     continue
                 # byte 8: L1 0x08, R1 0x04; byte 9: D-pad down/left/right/up
                 buttons = ((rep[8] & 0x0C) << 4) | (rep[9] & 0x0F)
+                stick_raw = rep[48:52]
+                if buttons == prev_buttons and stick_raw == prev_stick:
+                    continue
+                prev_stick = stick_raw
                 x, y = struct.unpack_from("<hh", rep, 48)
                 mag = max(abs(x), abs(y))
                 if mag > self.STICK_ON:
@@ -1482,7 +1740,9 @@ class MenuClicks(threading.Thread):
 
     def run(self) -> None:
         while True:
-            path = find_hidraw(DECK_HID)
+            # Without that motor there is nothing to tick, and the pad sends
+            # hundreds of reports a second.
+            path = find_hidraw(DECK_HID) if find_hidraw(RUMBLE_HID) else None
             if path:
                 try:
                     self.watch(path)
@@ -1496,6 +1756,7 @@ class Daemon:
         self.conf = load_conf()
         self.st = load_state()
         self.fan = Fan(self.conf)
+        self.heat = HeatLimit(self.conf)
         self.games = GameBoost(self.conf)
         self.perf_key = "{}"
         self.leds = Leds()
@@ -1507,6 +1768,7 @@ class Daemon:
         self.requests = open_request_socket()
         signal.signal(signal.SIGHUP, lambda *_: setattr(self, "reload", True))
         signal.signal(signal.SIGTERM, self.stop)
+        publish_profiles(self.heat.enabled)
         self.apply_profile(flash=False)
         self.leds.apply_sticks(self.st)
         ensure_gamepad_mode(self.conf)
@@ -1533,17 +1795,17 @@ class Daemon:
         g = game_perf(self.st)
         p = self.profile_now()
         apply_cpu(p)
-        apply_gpu(p)
+        # The game's own GPU range stands in for the profile's. Steam's TDP
+        # limit and manual clock go on top of either; the other way round a
+        # game's range cancelled the TDP limit.
+        lo, hi = GPU_RANGE[p]
+        gpu_max = apply_gpu(max(0, min(100, int(g.get("gpu_min", lo * 100)))) / 100,
+                            max(0, min(100, int(g.get("gpu_max", hi * 100)))) / 100)
+        tdp: dict[str, int] = {}
         if power_limits:
-            power_limits.apply(self.st)
-        # the game's caps go on top, after Steam's TDP limit (which resets the
-        # CPU ceiling), and a manual GPU clock from Steam still wins
-        if g.get("cpu_max"):
-            cap_cpu(max(30, min(100, int(g["cpu_max"]))) / 100)
-        if ("gpu_min" in g or "gpu_max" in g) and not self.st.get("gpu_manual_mhz"):
-            lo, hi = GPU_RANGE[p]
-            cap_gpu(max(0, min(100, int(g.get("gpu_min", lo * 100)))) / 100,
-                    max(0, min(100, int(g.get("gpu_max", hi * 100)))) / 100)
+            tdp, gpu_max = power_limits.apply(self.st, gpu_max)
+        frac = max(30, min(100, int(g["cpu_max"]))) / 100 if g.get("cpu_max") else None
+        self.heat.set_base(p, cpu_ceilings(p, tdp, frac), gpu_devfreq(), gpu_max)
         self.games.perf = g
         self.games.done.clear()
         self.perf_key = json.dumps(g, sort_keys=True)
@@ -1564,11 +1826,16 @@ class Daemon:
             bri = max(0, min(255, int(parts[3])))
         except ValueError:
             return
+        self.st = load_state()
         self.st["rgb"].update(mode=parts[1], color=color, brightness=bri)
         save_state(self.st)
         self.leds.apply_sticks(self.st)
 
     def action(self, name: str) -> None:
+        # Steam's TDP bridge and Zaviya Control save settings of their own and
+        # signal afterwards: start from the file, or the save below undoes a
+        # change that hasn't been reloaded yet.
+        self.st = load_state()
         if name == "profile-next":
             i = PROFILES.index(self.st["profile"])
             self.st["profile"] = PROFILES[(i + 1) % len(PROFILES)]
@@ -1636,6 +1903,7 @@ class Daemon:
     def run(self) -> None:
         keymap = {KEY_F13: "F13", KEY_F14: "F14", KEY_F15: "F15", KEY_F24: "F24"}
         next_slow = 0.0
+        next_games = 0.0
         next_ui_check = 0.0
         next_live = 0.0
         power_down_at = None
@@ -1727,7 +1995,10 @@ class Daemon:
             if now >= next_slow:
                 next_slow = now + 1.0
                 p = self.profile_now()
-                self.fan.tick(p, game_fan(self.st), os.path.exists(STANDBY_FLAG))
+                zones = zone_temps() if self.fan.enabled or self.heat.enabled else []
+                standby = os.path.exists(STANDBY_FLAG)
+                self.fan.tick(p, zones, game_fan(self.st), standby)
+                self.heat.tick(p, zones, standby)
                 self.leds.tick(self.st.get("power_led", True))
                 # Battery/heat light modes follow the device every 10 s.
                 if now >= next_live and not os.path.exists(STANDBY_FLAG):
@@ -1736,7 +2007,9 @@ class Daemon:
                     live = self.leds.live_color(mode) if mode in ("battery", "heat") else None
                     if live is not None and getattr(self.leds, "shown_rgb", None) != (mode, live):
                         self.leds.apply_sticks(self.st)
-                self.games.tick(p)
+                if now >= next_games:
+                    next_games = now + (1.0 if CURRENT_APPID else 3.0)
+                    self.games.tick(p)
                 # a game with settings of its own started or quit
                 if json.dumps(game_perf(self.st), sort_keys=True) != self.perf_key:
                     self.apply_profile(flash=False)

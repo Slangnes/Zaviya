@@ -83,10 +83,23 @@ def log(msg: str) -> None:
 
 def rd(path: str, default: str = "") -> str:
     try:
-        with open(path, encoding="utf-8") as fh:
+        # (a process name can end in half a character: they are cut at 15 bytes)
+        with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read().strip()
     except OSError:
         return default
+
+
+def read_steam_value(path: str = STEAM_FILE) -> int | None:
+    """Parse Steam's bind-mounted brightness file. Steam writes a C
+    NUL-terminated string (e.g. '25932\\0') and may overwrite without
+    truncating, so stop at the first NUL byte or newline."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read().split("\0", 1)[0].strip()
+            return int(text.splitlines()[0].strip() if text else 0)
+    except (OSError, ValueError):
+        return None
 
 
 def mounted(path: str) -> bool:
@@ -109,15 +122,19 @@ def notify_ready() -> None:
         pass
 
 
+_gamescope = ""         # /proc/<pid>/comm of the gamescope found last
+
+
 def game_mode() -> bool:
-    """A gamescope runs (Game Mode); Desktop Mode has none."""
+    """A gamescope runs (Game Mode); Desktop Mode has none. The one found last
+    is looked at first: a search reads the name of every process."""
+    global _gamescope
+    if rd(_gamescope).startswith("gamescope"):
+        return True
     for comm in glob.glob("/proc/[0-9]*/comm"):
-        try:
-            with open(comm, encoding="utf-8") as fh:
-                if fh.read().startswith("gamescope"):
-                    return True
-        except OSError:
-            continue
+        if rd(comm).startswith("gamescope"):
+            _gamescope = comm
+            return True
     return False
 
 
@@ -181,8 +198,9 @@ class Daemon:
         os.makedirs(RUN_DIR, exist_ok=True)
         # A restart finds its own mount still there: lift it to reach the
         # real file again.
-        if mounted(f"{BOTTOM}/brightness"):
-            subprocess.run(["umount", f"{BOTTOM}/brightness"], check=False)
+        while mounted(f"{BOTTOM}/brightness"):
+            if subprocess.run(["umount", "-l", f"{BOTTOM}/brightness"], check=False).returncode != 0:
+                break
         self.top = Panel(TOP)
         self.bottom = Panel(BOTTOM)
         # Steam sees the bottom panel's range; start from the top's level.
@@ -193,6 +211,7 @@ class Daemon:
         subprocess.run(["mount", "--bind", STEAM_FILE, f"{BOTTOM}/brightness"], check=True)
         self.mtime = os.stat(STEAM_FILE).st_mtime_ns
         self.level = frac
+        self.next_look = 0.0
         log(f"Steam's slider now drives both screens (top max {self.top.max}, bottom max {self.bottom.max})")
 
     def write_steam_file(self, value: int) -> None:
@@ -205,7 +224,7 @@ class Daemon:
         except (KeyError, OSError):
             pass
         os.chmod(tmp, 0o664)
-        if os.path.exists(STEAM_FILE) and mounted(f"{BOTTOM}/brightness"):
+        if os.path.exists(STEAM_FILE):
             # Bind mounts follow the inode: rewrite in place, never replace.
             with open(STEAM_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{value}\n")
@@ -221,11 +240,7 @@ class Daemon:
         os.replace(tmp, STATE)
 
     def steam_value(self) -> int | None:
-        try:
-            with open(STEAM_FILE, encoding="utf-8") as fh:
-                return int(fh.read().strip() or 0)
-        except (OSError, ValueError):
-            return None
+        return read_steam_value(STEAM_FILE)
 
     def apply(self, force: bool = False, top: bool = True) -> None:
         """top=False on the periodic pass: gamescope also sets the top panel
@@ -299,10 +314,13 @@ class Daemon:
         brightness atom), not through the file above: nothing changed for the
         bottom panel and the slider seemed to do nothing there. Take a top
         level we didn't write as Steam's new level."""
-        if not game_mode():
-            return False
         cur = self.top.read()
-        if cur < 0 or self.top.last < 0 or cur == self.top.last:
+        if cur < 0 or self.top.last < 0 or cur == self.top.last or time.monotonic() < self.next_look:
+            return False
+        if not game_mode():
+            # KDE set it. The level stays different, so don't search all of
+            # /proc again on every pass.
+            self.next_look = time.monotonic() + ENFORCE_S
             return False
         with self.lock:
             self.top.last = cur

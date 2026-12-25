@@ -30,6 +30,8 @@ const setMcu = callable("set_mcu");
 const setFan = callable("set_fan");
 const setPowerLed = callable("set_power_led");
 const setFlip = callable("set_flip");
+const setHighRefresh = callable("set_high_refresh");
+const setFreeFrames = callable("set_free_frames");
 const bootAndroid = callable("boot_android");
 const setMenuClicks = callable("set_menu_clicks");
 const setBypass = callable("set_bypass");
@@ -95,10 +97,18 @@ const REMAP_BUTTONS = [
 ];
 
 const PROFILES = [
-    { data: "silent", label: "Silent", desc: "Quiet fan, GPU capped at 75%, no game boost" },
-    { data: "balanced", label: "Balanced", desc: "Full clocks on demand, game threads on the big cores" },
-    { data: "turbo", label: "Turbo", desc: "Big cores held high, GPU floor raised, fan aggressive" },
+    { data: "silent", label: "Silent", fan: "Quiet fan", desc: "Quiet fan, GPU capped at 75%, no game boost" },
+    { data: "balanced", label: "Balanced", fan: "Fan as needed", desc: "Full clocks on demand, game threads on the big cores" },
+    { data: "turbo", label: "Turbo", fan: "Strong fan", desc: "Big cores held high, GPU floor raised, fan aggressive" },
 ];
+// AYN Thor: a profile also has a top CPU clock and a temperature it holds
+// (from konkrd, see get_state).
+function profileDesc(p, info) {
+    const mhz = ((info || {}).cpu_mhz || {})[p.data], heat = ((info || {}).heat_c || {})[p.data];
+    if (!mhz && !heat) return p.desc;
+    return [p.fan, mhz ? `CPU up to ${(mhz / 1000).toFixed(1)} GHz` : "every clock step",
+        heat ? `slows down above ${heat} °C` : null].filter(Boolean).join(", ");
+}
 const RGB_PRESETS = [
     { label: "Ember", mode: "static", color: "ff3c00" },
     { label: "Ice", mode: "static", color: "00b4ff" },
@@ -855,7 +865,7 @@ function Content() {
             section("Profile", [
                 row(jsx(DFL.DropdownItem, {
                     label: "Profile",
-                    description: prof.desc,
+                    description: profileDesc(prof, st.profile_info),
                     rgOptions: PROFILES.map((p) => ({ data: p.data, label: p.label })),
                     selectedOption: st.profile,
                     onChange: (o) => setProfile(o.data).then(refresh),
@@ -875,6 +885,24 @@ function Content() {
                     checked: !!st.bypass.on,
                     onChange: (v) => setBypass(v).then(refresh),
                 })) : null,
+            ]) : null,
+            st.has_high_refresh ? section("Screen", [
+                row(jsx(DFL.ToggleField, {
+                    label: "120 Hz screen",
+                    description: st.high_refresh
+                        ? "Games run at up to 120 fps on the top screen, which takes more power and gets hotter. Restart the Thor after a change"
+                        : "Off, the top screen and games run at up to 60, like on AYN's own system. Frame generation and a frame limit of 40 are better with 120. Restart the Thor after a change",
+                    checked: !!st.high_refresh,
+                    onChange: (v) => setHighRefresh(v).then(refresh),
+                })),
+                row(jsx(DFL.ToggleField, {
+                    label: "Hold games to the screen",
+                    description: st.free_frames
+                        ? "Off, a game without a frame limit renders as many frames as it can, which gets hot. Restart the Thor after a change"
+                        : "A game without a frame limit renders no more frames than the screen shows. Fast-forward in emulators needs this off, and Steam's own frame limit too. Restart the Thor after a change",
+                    checked: !st.free_frames,
+                    onChange: (v) => setFreeFrames(!v).then(refresh),
+                })),
             ]) : null,
             section("Frame limit", [
                 row(jsx(DFL.ToggleField, {
@@ -1020,7 +1048,7 @@ function Content() {
 // load, so it works with Quick Access closed and over games.
 const MODE_TOAST = {
     silent: { title: "🌙  Silent", body: "Quiet fan, GPU capped" },
-    balanced: { title: "⚖️  Balanced", body: "Full clocks on demand" },
+    balanced: { title: "⚖️  Balanced", body: "Speed when a game needs it" },
     turbo: { title: "⚡  Turbo", body: "Maximum performance, fan aggressive" },
 };
 function onMode(profile, boost, profileChanged) {

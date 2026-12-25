@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -47,6 +48,8 @@ import swipetype  # noqa: E402  (swipe typing, next to this file)
 QML = HERE / "qml" / "Main.qml"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "steamos-arm"
 CONFIG = CONFIG_DIR / "bottom-screen.json"
+# The settings to go back to after a game with its own (Games.before).
+BEFORE_GAME = CONFIG_DIR / "before-game.json"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 HOME_GESTURE = Path(os.environ.get("GAMESCOPE_HOME_GESTURE", RUNTIME / "bottom-screen.home"))
 KONKRD_SOCK = "/run/konkrd/request"
@@ -67,6 +70,9 @@ DEFAULT_CONFIG = {
     # Seconds without a touch before the dashboard steps back to the app it
     # was opened over (AYN button); 0 keeps it up.
     "dash_idle_s": 0,
+    # Seconds without a touch before this screen goes off while a game is in
+    # front on the top one; 0 leaves it on.
+    "game_off_s": 0,
     "pad_speed": 1.6,           # trackpad: top-screen pixels per pad pixel
     "pad_natural": False,       # two-finger scroll direction
     "autocorrect": True,
@@ -105,7 +111,8 @@ def log(msg: str) -> None:
 
 def rd(path: str, default: str = "") -> str:
     try:
-        with open(path, encoding="utf-8") as fh:
+        # (the kernel can cut a process's name in the middle of a character)
+        with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read().strip()
     except OSError:
         return default
@@ -113,12 +120,47 @@ def rd(path: str, default: str = "") -> str:
 
 def run(*cmd: str, timeout: float = 5.0) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
 MODEL = rd("/sys/firmware/devicetree/base/model").rstrip("\0")
+
+
+class Changes:
+    """Lets the UI wait for news instead of asking several times a second:
+    /nav?seen=TAG and /keyboard?seen=TAG answer when what they return differs
+    from TAG, or after WAIT_S. bump() says something may have changed; what
+    changes without one is only seen after `again()` seconds."""
+    WAIT_S = 25.0
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.gen = 0
+
+    def bump(self) -> None:
+        with self.cond:
+            self.gen += 1
+            self.cond.notify_all()
+
+    def answer(self, seen: str | None, read, again=lambda: 60.0) -> dict:
+        end = time.monotonic() + self.WAIT_S
+        while True:
+            with self.cond:
+                gen = self.gen
+            out = read()
+            tag = format(zlib.crc32(json.dumps(out, sort_keys=True).encode()), "x")
+            left = end - time.monotonic()
+            if seen is None or tag != seen or left <= 0:
+                return {**out, "tag": tag}
+            wait = min(left, again())     # not under `cond`: it takes locks that bump() is called with
+            with self.cond:
+                if self.gen == gen:
+                    self.cond.wait(wait)
+
+
+CHANGES = Changes()
 
 
 # ---------------------------------------------------------------- config ----
@@ -138,12 +180,13 @@ def save_config(cfg: dict) -> None:
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2))
     os.replace(tmp, CONFIG)
+    CHANGES.bump()
 
 
 # ----------------------------------------------------------------- stats ----
 def battery() -> dict:
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") != "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") != "Battery" or rd(f"{b}/scope", "System") == "Device":
             continue
         try:
             out = {"percent": int(rd(f"{b}/capacity", "0")), "status": rd(f"{b}/status")}
@@ -206,8 +249,8 @@ def cpu() -> dict:
 
 def power_watts() -> float | None:
     """Battery draw in W (voltage x current), None when unknown."""
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") == "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") == "Battery" and rd(f"{b}/scope", "System") != "Device":
             try:
                 w = int(rd(f"{b}/voltage_now")) * int(rd(f"{b}/current_now")) / 1e12
             except ValueError:
@@ -228,8 +271,10 @@ def memory() -> dict:
 
 
 class FpsReader:
-    """Game frame rate from gamescope's stats FIFO ("fps=<float>" lines).
-    None once no game has drawn for a few seconds (desktop apps, Steam UI)."""
+    """Game frame rate from gamescope's stats FIFO ("fps=<float>" lines, one
+    every FRAMES frames). None once the next one is well overdue: no game has
+    drawn for a while (desktop apps, Steam UI)."""
+    FRAMES = 300
     def __init__(self):
         self.fps: float | None = None
         self.at = 0.0
@@ -251,7 +296,10 @@ class FpsReader:
             time.sleep(2)
 
     def get(self) -> float | None:
-        return round(self.fps) if self.fps is not None and time.monotonic() - self.at < 3 else None
+        if self.fps is None:
+            return None
+        due = self.FRAMES / max(self.fps, 1)
+        return round(self.fps) if time.monotonic() - self.at < min(20, max(3, 1.5 * due)) else None
 
 
 FPS = FpsReader()
@@ -354,19 +402,35 @@ def _panel_rates() -> list[int]:
 PANEL_RATES: list[int] | None = None
 
 
+# What Steam's display says: the app in front and the refresh rate chosen.
+# Games.watch reads both with one xprop every few seconds.
+STEAM_PROPS = {"app": 0, "refresh": 0, "at": 0.0}
+
+
+def read_steam_props() -> None:
+    out = run("env", f"DISPLAY={steam_display()}", "xprop", "-root",
+              "GAMESCOPE_FOCUSED_APP", "GAMESCOPE_DYNAMIC_REFRESH")
+    for key, name in (("app", "GAMESCOPE_FOCUSED_APP"), ("refresh", "GAMESCOPE_DYNAMIC_REFRESH")):
+        m = re.search(name + r"\(\w+\) = (\d+)", out)
+        STEAM_PROPS[key] = int(m.group(1)) if m else 0
+    STEAM_PROPS["at"] = time.monotonic()
+
+
 def refresh_state() -> dict | None:
     """The refresh rate games get on the top screen: Steam's own refresh
     slider sets GAMESCOPE_DYNAMIC_REFRESH on its display, so this reads and
     sets the same thing (and Steam changes it again for a game with its own
-    setting). choice 0: none made, games get the panel's highest."""
+    setting). choice 0: none made, games get the highest rate there is. None
+    with a single rate, as on a Thor kept at 60 Hz (panel-modes): there is
+    nothing to choose."""
     global PANEL_RATES
     if PANEL_RATES is None:
         PANEL_RATES = _panel_rates()
     if len(PANEL_RATES) < 2:
         return None
-    m = re.search(r"= (\d+)", run("env", f"DISPLAY={steam_display()}", "xprop", "-root",
-                                  "GAMESCOPE_DYNAMIC_REFRESH"))
-    choice = int(m.group(1)) if m else 0
+    if STEAM_PROPS["at"] == 0.0:
+        read_steam_props()
+    choice = STEAM_PROPS["refresh"]
     return {"rates": PANEL_RATES, "choice": choice if choice in PANEL_RATES else 0}
 
 
@@ -382,6 +446,7 @@ def set_refresh(hz: int) -> bool:
         run("env", disp, "xprop", "-root", "-remove", "GAMESCOPE_DYNAMIC_REFRESH")
     else:
         return False
+    STEAM_PROPS["refresh"] = hz
     return True
 
 
@@ -466,13 +531,16 @@ class Games:
     on Steam's display) and its name from Steam's app manifests. Also applies
     per-game settings: when a game with remembered settings comes to the
     front, its profile, fan and refresh rate are set, and what was there
-    before goes back when it leaves."""
+    before goes back when it leaves. That is kept in a file: konkrd saves the
+    profile it is given, so switching the device off in a game with Turbo
+    left Turbo on for every game after it."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.appid = 0
         self.names: dict[int, str] = {}
         self.before: dict | None = None     # settings to restore after a game
+        self.due = False                    # ... now, once konkrd takes them
         self.opened: dict[int, list[str]] = {}  # companion apps we opened, per game
 
     def name(self, appid: int) -> str:
@@ -488,9 +556,8 @@ class Games:
         return name
 
     def poll(self) -> int:
-        m = re.search(r"= (\d+)", run("env", f"DISPLAY={steam_display()}", "xprop", "-root",
-                                      "GAMESCOPE_FOCUSED_APP"))
-        appid = int(m.group(1)) if m else 0
+        read_steam_props()
+        appid = STEAM_PROPS["app"]
         return 0 if appid in NOT_GAMES else appid
 
     def state(self, cfg: dict) -> dict:
@@ -507,18 +574,21 @@ class Games:
                 "refresh": r["choice"] if r else 0}
 
     @staticmethod
-    def apply(st: dict) -> None:
+    def apply(st: dict) -> bool:
+        """False if konkrd did not get them."""
+        got = []
         if st.get("profile") in ("silent", "balanced", "turbo"):
-            konkrd(f"profile-{st['profile']}")
+            got.append(konkrd(f"profile-{st['profile']}"))
         mode = st.get("fan_mode")
         if mode == "boost":
-            konkrd("fan-boost-on")
+            got.append(konkrd("fan-boost-on"))
         elif mode == "fixed":
-            konkrd(f"fan-fixed:{int(st.get('fan_fixed', 50))}")
+            got.append(konkrd(f"fan-fixed:{int(st.get('fan_fixed', 50))}"))
         elif mode == "auto":
-            konkrd("fan-auto")
+            got.append(konkrd("fan-auto"))
         if "refresh" in st:
             set_refresh(int(st["refresh"] or 0))
+        return all(got)
 
     def remember(self, on: bool) -> bool:
         with self.lock:
@@ -553,28 +623,61 @@ class Games:
                 self.opened[appid] = mine
                 log(f"game {appid}: opened {', '.join(mine)}")
 
+    def keep_before(self, st: dict | None) -> None:
+        self.before, self.due = st, False
+        try:
+            if st is None:
+                BEFORE_GAME.unlink(missing_ok=True)
+            else:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                BEFORE_GAME.write_text(json.dumps(st))
+        except OSError as exc:
+            log(f"{BEFORE_GAME}: {exc}")
+
+    def restore_before(self) -> None:
+        if self.apply(self.before or {}):
+            log("game left: settings from before it")
+            self.keep_before(None)
+        else:           # konkrd is starting: again at the next look, without what it has no part in
+            self.before.pop("refresh", None)
+
     def watch(self) -> None:
+        try:
+            saved = json.loads(BEFORE_GAME.read_text())
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, dict):
+            # Never left properly, or it still runs and only we started again. The
+            # refresh rate went with the old session, if this is a new one.
+            self.before, self.due = saved, True
+            if not self.poll():
+                if not STEAM_PROPS["refresh"]:
+                    saved.pop("refresh", None)
+                self.restore_before()
         while True:
             time.sleep(3)
             try:
                 appid = self.poll()
+                PANEL.idle(appid)
             except Exception:
                 continue
             with self.lock:
-                if appid == self.appid:
-                    continue
                 left, self.appid = self.appid, appid
-            self.companions(left, appid)
-            per = load_config().get("per_game", {})
-            if appid and str(appid) in per:
-                if self.before is None:
-                    self.before = self.current_settings()
-                log(f"game {appid}: its remembered settings")
-                self.apply(per[str(appid)])
-            elif left and self.before is not None and not (appid and str(appid) in per):
-                log("game left: settings from before it")
-                self.apply(self.before)
-                self.before = None
+            if appid != left:
+                CHANGES.bump()
+                self.companions(left, appid)
+                per = load_config().get("per_game", {})
+                self.due = self.before is not None
+                if appid and str(appid) in per:
+                    if self.before is None:
+                        self.keep_before(self.current_settings())
+                    elif "refresh" not in self.before:          # back already; the rest waits for konkrd
+                        self.keep_before({**self.before, "refresh": self.current_settings()["refresh"]})
+                    log(f"game {appid}: its remembered settings")
+                    self.apply(per[str(appid)])
+                    self.due = False
+            if self.due:
+                self.restore_before()
 
 
 GAMES = Games()
@@ -728,19 +831,6 @@ def notes_put(appid: int, text: str) -> bool:
 
 
 # --------------------------------------------------------------- toggles ----
-def toggles() -> dict:
-    wifi = run("nmcli", "radio", "wifi").strip()
-    bt = re.search(r"Powered:\s*(\w+)", run("bluetoothctl", "show", timeout=3))
-    # Bypass charging (steamos-arm-power); None where the battery can't.
-    bp = run("busctl", "--system", "get-property", "org.steamos_arm.Power", "/org/steamos_arm/Power",
-             "org.steamos_arm.Power1", "BypassCharging", timeout=3).split()
-    sup = run("busctl", "--system", "get-property", "org.steamos_arm.Power", "/org/steamos_arm/Power",
-              "org.steamos_arm.Power1", "BypassSupported", timeout=3).split()
-    return {"wifi": wifi == "enabled" if wifi else None,
-            "bluetooth": (bt.group(1) == "yes") if bt else None,
-            "bypass": (bp[-1] == "true") if bp and sup and sup[-1] == "true" else None}
-
-
 def set_toggle(name: str, on: bool) -> bool:
     if name == "wifi":
         run("nmcli", "radio", "wifi", "on" if on else "off")
@@ -859,12 +949,6 @@ def set_rgb(b: dict) -> bool:
     except OSError as exc:
         log(f"konkrd: {exc}")
         return False
-
-
-def volume() -> dict:
-    out = run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
-    m = re.search(r"Volume:\s*([0-9.]+)", out)
-    return {"percent": round(float(m.group(1)) * 100) if m else -1, "muted": "MUTED" in out}
 
 
 def set_volume(percent: int | None = None, mute: str | None = None) -> None:
@@ -1219,9 +1303,33 @@ def hub(*args: str, timeout: int = 60) -> dict:
         return {"error": str(exc)}
 
 
-def hub_status() -> dict:
-    global _hub_cache
-    if time.monotonic() - _hub_cache[0] > 1.0:
+def _hub_moved() -> tuple:
+    """Differs once anything was installed, removed or updated, or a job moved."""
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "steamos-arm" / "hub"
+    data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    out = []
+    for p in (state / "installed.json", state / "jobs", state / "steam.json",
+              data / "icons/hicolor/256x256/apps",      # (the hub fetches the tiles' pictures)
+              Path.home() / ".local/share/flatpak/.changed", Path("/var/lib/flatpak/.changed")):
+        try:
+            out.append(p.stat().st_mtime_ns)
+        except OSError:
+            out.append(0)
+    return tuple(out)
+
+
+_hub_seen: tuple = ()
+
+
+def hub_status(home: bool = False) -> dict:
+    """The hub's catalog. The home page asks every few seconds only for its
+    few "get this" tiles, so it gets the last answer until something moved."""
+    global _hub_cache, _hub_seen
+    age, moved = time.monotonic() - _hub_cache[0], _hub_moved()
+    busy = any((a.get("job") or {}).get("state") == "running" for a in _hub_cache[1].get("apps", []))
+    keep_s = 30 if busy else 600            # (an installer that was killed moves nothing)
+    if age > 1.0 and not (home and "apps" in _hub_cache[1] and moved == _hub_seen and age < keep_s):
+        _hub_seen = moved
         _hub_cache = (time.monotonic(), hub("status"))
     return _hub_cache[1]
 
@@ -1383,7 +1491,7 @@ class Apps:
     def __init__(self):
         self.procs: dict[str, subprocess.Popen] = {}
         self.flatpak: dict[str, str] = {}     # app -> flatpak id, for close
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()         # launch() of one that runs asks for its pids()
 
     def launch(self, app_id: str) -> bool:
         with self.lock:
@@ -1472,9 +1580,9 @@ def descendants(pid: int) -> set[int]:
     children: dict[int, list[int]] = {}
     for stat in glob.glob("/proc/[0-9]*/stat"):
         try:
-            fields = Path(stat).read_text().rsplit(")", 1)[1].split()
+            fields = rd(stat).rsplit(")", 1)[1].split()
             children.setdefault(int(fields[1]), []).append(int(stat.split("/")[2]))
-        except (OSError, IndexError, ValueError):
+        except (IndexError, ValueError):
             continue
     out, todo = set(), [pid]
     while todo:
@@ -1502,17 +1610,20 @@ def window_pid(wid: str) -> int:
 
 
 # Whether the dashboard itself is on the bottom panel. While an app covers it,
-# /state skips sampling the stats (the UI keeps polling for the app rows), so
-# a hidden dashboard costs next to nothing.
+# /state skips sampling the stats, so a hidden dashboard costs next to nothing.
+# /nav has it too: the UI asks for the stats at once when it is back.
 DASHBOARD_SHOWN = threading.Event()
 DASHBOARD_SHOWN.set()
 
 
+def dashboard_shown(shown: bool) -> None:
+    if shown != DASHBOARD_SHOWN.is_set():
+        (DASHBOARD_SHOWN.set if shown else DASHBOARD_SHOWN.clear)()
+        CHANGES.bump()
+
+
 def set_base_window(wid: str | None, dashboard: bool = False) -> None:
-    if dashboard:
-        DASHBOARD_SHOWN.set()
-    else:
-        DASHBOARD_SHOWN.clear()
+    dashboard_shown(dashboard)
     if DESKTOP:
         return                      # KWin stacks the windows there
     if wid:
@@ -1524,7 +1635,7 @@ def set_base_window(wid: str | None, dashboard: bool = False) -> None:
 
 def show_dashboard() -> None:
     if DESKTOP:
-        DASHBOARD_SHOWN.set()
+        dashboard_shown(True)
         kwin_show_panel()
         return
     KEYBOARD.set(False)
@@ -1576,6 +1687,8 @@ class Nav:
             self.page, self.serial, self.front = page, self.serial + 1, None
             if page != "dash":
                 self.under = None
+        CHANGES.bump()
+        PANEL.wake()
         show_dashboard()
 
     def ui_page(self, page: str) -> None:
@@ -1588,6 +1701,8 @@ class Nav:
     def app_in_front(self, app_id: str) -> None:
         with self.lock:
             self.front, self.under = app_id, None
+        CHANGES.bump()
+        PANEL.wake()
 
     def app_closed(self, app_id: str) -> None:
         with self.lock:
@@ -1611,6 +1726,7 @@ class Nav:
         self.show("dash")
         with self.lock:
             self.under = front
+        CHANGES.bump()
 
     def back_from_dash(self, under: str | None = None) -> None:
         if under is None:
@@ -1625,21 +1741,96 @@ PAGES = ("home", "dash", "pad", "keys", "settings", "apps", "notes", "newweb", "
 DASH_TOGGLE = RUNTIME / "bottom-screen.dash"
 
 
+class BottomPanel:
+    """The bottom panel really off: its gamescope lets go of the CRTC, so
+    nothing is scanned out and the panel has no power (at brightness 0 both
+    go on). The touchscreen has its own supplies: a touch, or the AYN button,
+    brings it back. Desktop Mode has no gamescope here: only dark, as before."""
+    FLAG = RUNTIME / "bottom-screen.off"    # names our gamescope: konkr-sleep leaves it off on wake
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.off = False
+        self.auto = False           # off by itself, so the game ending turns it on
+        self.at = 0.0
+        self.FLAG.unlink(missing_ok=True)
+
+    def set(self, on: bool, auto: bool = False) -> None:
+        with self.lock:
+            if DESKTOP or on != self.off:
+                return
+            by_hand = self.off and not self.auto
+            run("gamescopectl", "drm_sleep_internal_screen", "0" if on else "1", timeout=3)
+            if on:
+                self.FLAG.unlink(missing_ok=True)
+            else:
+                self.FLAG.write_text(os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", ""))
+            self.off, self.auto, self.at = not on, auto and not on, time.monotonic()
+        if by_hand:                 # "Turn off" had put its light out, too
+            dual_backlight({"op": "set", "bottom_on": True})
+        CHANGES.bump()
+
+    def wake(self, asked: bool = False) -> None:
+        """For something new to see. "Turn off" lasts until a touch or a button."""
+        with self.lock:             # (idle() may be switching it off right now)
+            on = asked or self.auto
+        if on:
+            self.set(True)
+
+    def touched(self) -> None:
+        if self.off and time.monotonic() - self.at > 0.5:       # (not the tap on "Turn off" itself)
+            self.set(True)
+
+    def idle(self, appid: int) -> None:
+        """From the game watcher, every few seconds. An app here or the stats
+        page is there to be looked at: those stay on."""
+        wait, nav = int(load_config().get("game_off_s", 0) or 0), NAV.state()
+        if self.off:
+            if self.auto and not appid:
+                self.set(True)
+        elif (wait and appid and not nav["front"] and nav["page"] != "dash"
+              and time.monotonic() - max(last_touch, self.at) > wait):
+            self.set(False, auto=True)
+
+
+PANEL = BottomPanel()
+
+
+def watch_dir(d: Path) -> int | None:
+    """An inotify descriptor for files written or touched in d."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC)
+        if fd >= 0 and libc.inotify_add_watch(fd, os.fsencode(d), 0x4 | 0x8 | 0x80) >= 0:   # ATTRIB, CLOSE_WRITE, MOVED_TO
+            return fd
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
 def watch_home_gesture() -> None:
     """GAMESCOPE_HOME_GESTURE (swipe up from the bottom edge) and konkrd's
     AYN-key files: .home (held) and .dash (short press)."""
     files = {HOME_GESTURE: NAV.home, DASH_TOGGLE: NAV.toggle_dash}
+    news = watch_dir(HOME_GESTURE.parent)       # first, so nothing falls between the two
     last = {f: (f.stat().st_mtime if f.exists() else 0.0) for f in files}
     while True:
-        time.sleep(0.12)
+        if news is None:
+            time.sleep(0.12)
+        else:
+            time.sleep(0.02)            # several files at once are one piece of news
+            os.read(news, 65536)        # blocks until a file there was written
         for f, act in files.items():
             try:
                 m = f.stat().st_mtime
             except OSError:
                 continue
-            if m != last[f]:
-                last[f] = m
+            pressed = abs(m - last[f]) > 0.05       # konkrd makes the file, then sets its time: one press
+            last[f] = m
+            if pressed:
                 try:
+                    PANEL.wake(asked=True)
                     act()
                 except Exception as exc:   # never stop watching
                     log(f"{f.name}: {exc}")
@@ -1676,8 +1867,14 @@ def touch_event_nodes() -> list[str]:
     return out
 
 
+_steam = ("", ":0")         # its process and DISPLAY: the game watcher asks every 3 s
+
+
 def steam_display() -> str:
     """DISPLAY of the running Steam client (Game Mode's Xwayland)."""
+    global _steam
+    if _steam[0] and rd(f"/proc/{_steam[0]}/comm") == "steam":
+        return _steam[1]
     uid = os.getuid()
     for pid in os.listdir("/proc"):
         if not pid.isdigit() or rd(f"/proc/{pid}/comm") != "steam":
@@ -1685,12 +1882,13 @@ def steam_display() -> str:
         try:
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 continue
-            env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except OSError:
             continue
         for e in env:
             if e.startswith(b"DISPLAY="):
-                return e[8:].decode()
+                _steam = (pid, e[8:].decode())
+                return _steam[1]
     return ":0"
 
 
@@ -1752,6 +1950,7 @@ def watch_touch_activity() -> None:
         global last_touch
         if touched:
             last_touch = time.monotonic()
+            PANEL.touched()
         if touched and time.monotonic() - last_nudge >= NUDGE_S:
             last_nudge = time.monotonic()
             try:
@@ -2104,11 +2303,13 @@ class KeyboardOverlay:
 
     def set(self, visible: bool, top=None) -> None:
         with self.lock:
+            shown = self.visible
             if top is not None:
                 self.top = bool(top)
-            if visible == self.visible:
-                return
             self.visible = visible
+            CHANGES.bump()
+            if visible == shown:
+                return
             wid = self._window()
             if not wid:
                 return
@@ -2254,7 +2455,7 @@ class Handler(BaseHTTPRequestHandler):
                             for i in APPS.running() if i in apps],
             }
             if not rows["running"]:
-                DASHBOARD_SHOWN.set()       # last app gone: gamescope shows us again
+                dashboard_shown(True)       # last app gone: gamescope shows us again
                 if NAV.state()["front"]:
                     NAV.show("home")
             rows["nav"] = NAV.state()
@@ -2276,7 +2477,6 @@ class Handler(BaseHTTPRequestHandler):
                 "backlights": backlights(),
                 "dual": dual_backlight(),
                 "rgb": rgb_state(),
-                "volume": volume(),
                 "pinned": [{k: apps[i][k] for k in ("id", "name", "icon")} for i in cfg["pinned"] if i in apps],
                 "running": [{"id": i, "name": apps[i]["name"], "icon": apps[i]["icon"]}
                             for i in APPS.running() if i in apps],
@@ -2290,7 +2490,6 @@ class Handler(BaseHTTPRequestHandler):
                 "game": GAMES.state(cfg),
                 "fg": fg_state(GAMES.state(cfg)["appid"]),
                 "sessions": sessions_get(4),
-                "toggles": toggles(),
                 "desktop": DESKTOP,
                 "media": media(),
             })
@@ -2304,35 +2503,23 @@ class Handler(BaseHTTPRequestHandler):
             choices += sorted(({"id": a["id"], "name": a["name"]} for a in list_apps()), key=lambda a: a["name"].lower())
             self.reply({"games": known_games(), "apps": choices,
                         "map": cfg.get("companions", {}), "close": cfg.get("companions_close", True)})
-        elif self.path == "/nav":
-            # Cheap: the UI polls this a few times a second (the AYN button).
-            cfg = load_config()
-            apps = {a["id"]: a for a in list_apps() + web_entries(cfg)}
-            running = [{"id": i, "name": apps[i]["name"], "icon": apps[i]["icon"]}
-                       for i in APPS.running() if i in apps]
-            if not running and NAV.state()["front"]:
-                NAV.show("home")
-            dual = dual_backlight() if os.path.exists(THOR_BACKLIGHT_SOCK) else None
-            self.reply({
-                "nav": NAV.state(),
-                "running": running,
-                "pinned": [{k: apps[i][k] for k in ("id", "name", "icon")} for i in cfg["pinned"] if i in apps],
-                "web": web_entries(cfg),
-                "bottom_on": dual.get("bottom_on", True) if dual else True,
-            })
+        elif self.path.split("?")[0] == "/nav":
+            # The UI waits here for the AYN button, apps coming and going...
+            # An app can end by itself, so with one running look each second.
+            self.reply(CHANGES.answer(self.seen(), self.nav, lambda: 1.0 if APPS.running() else 60.0))
         elif self.path == "/notes":
             st = GAMES.state(load_config())
             self.reply({"appid": st["appid"], "name": st["name"], "text": notes_get(st["appid"])})
-        elif self.path == "/keyboard":
-            self.reply(KEYBOARD.state())
+        elif self.path.split("?")[0] == "/keyboard":
+            self.reply(CHANGES.answer(self.seen(), KEYBOARD.state))
         elif self.path == "/recent":
             self.reply({"games": recent_games()})
             return
         elif self.path == "/skins":
             self.reply({"skins": skins(), "user_folder": str(SKIN_DIRS[1][0])})
             return
-        elif self.path == "/hub":
-            self.reply(hub_status())
+        elif self.path in ("/hub", "/hub?home"):
+            self.reply(hub_status(home=self.path.endswith("?home")))
             return
         elif self.path == "/apps":
             pinned = set(load_config()["pinned"])
@@ -2340,6 +2527,29 @@ class Handler(BaseHTTPRequestHandler):
                         for a in list_apps()])
         else:
             self.reply({"error": "not found"}, 404)
+
+    def seen(self) -> str | None:
+        _, _, q = self.path.partition("?seen=")
+        return q if "?seen=" in self.path else None
+
+    @staticmethod
+    def nav() -> dict:
+        cfg = load_config()
+        apps = {a["id"]: a for a in list_apps() + web_entries(cfg)}
+        running = [{"id": i, "name": apps[i]["name"], "icon": apps[i]["icon"]}
+                   for i in APPS.running() if i in apps]
+        if not running and NAV.state()["front"]:
+            NAV.show("home")
+        dual = dual_backlight() if os.path.exists(THOR_BACKLIGHT_SOCK) else None
+        return {
+            "nav": NAV.state(),
+            "shown": DASHBOARD_SHOWN.is_set(),
+            "running": running,
+            "game": GAMES.appid,
+            "pinned": [{k: apps[i][k] for k in ("id", "name", "icon")} for i in cfg["pinned"] if i in apps],
+            "web": web_entries(cfg),
+            "bottom_on": not PANEL.off and (dual.get("bottom_on", True) if dual else True),
+        }
 
     def do_POST(self):
         if not self.authorised():
@@ -2353,7 +2563,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == ["brightness"]:
             if any(k in b for k in ("level", "bottom_share", "bottom_on")):
                 req = {"op": "set", **{k: b[k] for k in ("level", "bottom_share", "bottom_on") if k in b}}
-                ok = dual_backlight(req) is not None
+                if b.get("bottom_on"):
+                    PANEL.set(True)         # power first: a panel that is off refuses its brightness
+                ok = dual_backlight(req) is not None or "bottom_on" in b
+                if b.get("bottom_on") is False:
+                    PANEL.set(False)
             else:
                 ok = set_brightness(str(b.get("id", "")), int(b.get("percent", 50)))
         elif path == ["rgb"]:
@@ -2522,6 +2736,7 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         continue
             cfg["dash_idle_s"] = max(0, min(600, int(cfg["dash_idle_s"])))
+            cfg["game_off_s"] = max(0, min(3600, int(cfg["game_off_s"])))
             cfg["pad_speed"] = max(0.4, min(5.0, float(cfg["pad_speed"])))
             save_config(cfg)
         elif path == ["launcher"]:
@@ -2557,9 +2772,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": "not found"}, 404)
             return
         self.reply({"ok": bool(ok)})
+        if path[0] not in ("remote", "type"):       # (a trackpad move changes nothing the UI shows)
+            CHANGES.bump()
 
 
 def main() -> int:
+    if (dual_backlight() or {}).get("bottom_on") is False:
+        PANEL.set(False)            # "Turn off" lasts over a restart: its light is still out
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()

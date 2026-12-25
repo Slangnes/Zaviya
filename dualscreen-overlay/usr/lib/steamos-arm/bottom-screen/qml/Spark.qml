@@ -1,4 +1,4 @@
-// The last minute of a reading as a soft area line (values left to right,
+// The last 60 values of a reading as a soft area line (left to right,
 // oldest first, scaled to max).
 import QtQuick
 import QtQuick.Shapes

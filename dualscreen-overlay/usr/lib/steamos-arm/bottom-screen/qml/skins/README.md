@@ -29,14 +29,14 @@ import them with
 
 | `dash.` | |
 |---|---|
-| `st` | the latest stats, once a second: `fps`, `battery {percent, status, hours_left}`, `temps {cpu, gpu, hot}`, `cpu {ghz, load}`, `gpu {mhz, max_mhz}`, `power_w`, `memory {used_gb, total_gb}`, `fan`, `fan_mode`, `net {down, up}`, `refresh {rates, choice}`, `game {appid, name, art {hero, logo, cover, blur}}`, `fg {multiplier}` |
-| `fpsHist` | the frame rate once a second over the last minute (empty with no game) |
-| `fpsAvg`, `fpsMin` | over that minute |
+| `st` | the latest stats, once a second (every 2 s with a game in front): `fps`, `battery {percent, status, hours_left}`, `temps {cpu, gpu, hot}`, `cpu {ghz, load}`, `gpu {mhz, max_mhz}`, `power_w`, `memory {used_gb, total_gb}`, `fan`, `fan_mode`, `net {down, up}`, `refresh {rates, choice}`, `game {appid, name, art {hero, logo, cover, blur}}`, `fg {multiplier}` |
+| `fpsHist` | the last 60 frame rate readings (empty with no game) |
+| `fpsAvg`, `fpsMin` | over those |
 | `graphPoints(w, h)` | `fpsHist` as points for a `PathPolyline` |
 | `batteryLine()` | "2 h 36 min left", "charging"... |
-| `cpuHist`, `gpuHist`, `powHist`, `heatHist` | the last minute of each, for `Spark` |
+| `cpuHist`, `gpuHist`, `powHist`, `heatHist` | the last 60 readings of each, for `Spark` |
 | `sessionLine()`, `energyWh` | how long this game has run, and the energy it took |
-| `drawLine()` | how long the battery lasts at the last minute's draw |
+| `drawLine()` | how long the battery lasts at the draw of those readings |
 | `cap(text)` | Capitalised |
 
 Fields may be added later, so guard against missing ones. A skin that fails

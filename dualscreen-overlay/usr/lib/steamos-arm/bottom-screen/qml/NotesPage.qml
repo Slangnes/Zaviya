@@ -6,7 +6,7 @@ import QtQuick.Layouts
 
 Item {
     id: np
-    property int appid: -1
+    property real appid: -1              // (too large for an int with a non-Steam game)
     property string gameName: ""
     property bool dirty: false
     function load() {

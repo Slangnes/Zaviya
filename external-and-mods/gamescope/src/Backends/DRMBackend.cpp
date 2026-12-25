@@ -1064,6 +1064,19 @@ static mode_blocklist_entry g_badModes[] =
 	{ 4096, 2160, 0 },
 };
 
+// Zaviya: the fastest refresh rate to use on the built-in panel, 0 for every
+// one it lists. The session sets GAMESCOPE_MAX_REFRESH=60 on the AYN Thor
+// until 120 Hz is switched on.
+static uint32_t panel_max_refresh()
+{
+	static const uint32_t s_uMaxRefresh = []() -> uint32_t
+	{
+		const char *pszMaxRefresh = getenv( "GAMESCOPE_MAX_REFRESH" );
+		return pszMaxRefresh ? uint32_t( std::max( atoi( pszMaxRefresh ), 0 ) ) : 0u;
+	}();
+	return s_uMaxRefresh;
+}
+
 static const drmModeModeInfo *find_mode( const drmModeConnector *connector, int hdisplay, int vdisplay, uint32_t vrefresh )
 {
 	for (int i = 0; i < connector->count_modes; i++) {
@@ -1514,6 +1527,15 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 			s_ExternalBroadcastRGBMode = mode_info.broadcast_mode;
 			mode = find_mode(best->GetModeConnector(), mode_info.width, mode_info.height, mode_info.refresh);
 		}
+	}
+
+	// Zaviya: a portrait panel never matches the session's landscape size, and
+	// the first mode it lists can be faster than the limit.
+	if ( !mode && panel_max_refresh() && best->GetScreenType() == gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL )
+	{
+		auto rates = best->GetValidDynamicRefreshRates();
+		if ( !rates.empty() )
+			mode = find_mode( best->GetModeConnector(), 0, 0, rates.back() );
 	}
 
 	if (!mode) {
@@ -3213,6 +3235,8 @@ namespace gamescope
 			{
 				const drmModeModeInfo *pMode = &m_pConnector->modes[i];
 				if ( pMode->hdisplay != pPreferredMode->hdisplay || pMode->vdisplay != pPreferredMode->vdisplay )
+					continue;
+				if ( panel_max_refresh() && pMode->vrefresh > panel_max_refresh() )
 					continue;
 				if ( !Algorithm::Contains( m_Mutable.ValidDynamicRefreshRates, pMode->vrefresh ) )
 					m_Mutable.ValidDynamicRefreshRates.push_back( pMode->vrefresh );

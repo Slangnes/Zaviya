@@ -790,8 +790,8 @@ dsu_ready (gint fd, GIOCondition condition, gpointer user_data)
 		bridge->gyro_dps[1] = read_float_le (packet + 92);
 		bridge->gyro_dps[2] = read_float_le (packet + 96);
 		bridge->have_motion = TRUE;
-		/* Renew registration like Cemu. */
-		dsu_send_register (bridge);
+		/* tick_cb renews the registration five times a second; the server
+		 * keeps it for five seconds. Doing it here too doubled the traffic. */
 	}
 	return G_SOURCE_CONTINUE;
 }

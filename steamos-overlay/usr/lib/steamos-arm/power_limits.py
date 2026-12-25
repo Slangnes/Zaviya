@@ -16,8 +16,8 @@ steamos-arm-power bridge writes what Steam's Quick Access asks for:
                  little cores are left alone, they barely draw anything.
   gpu_manual_mhz Steam's "Manual GPU clock": the GPU held at that clock.
 
-Nothing here is applied when neither is set, so the profiles behave exactly
-as before.
+With neither set, the big clusters go back to their top clock and the GPU
+keeps the profile's range.
 """
 from __future__ import annotations
 
@@ -134,8 +134,17 @@ def _snap(freqs: list[int], want: float) -> int:
     return below[-1] if below else freqs[0]
 
 
-def apply(state: dict) -> None:
+def apply(state: dict, gpu_max: int | None = None) -> tuple[dict[str, int], int | None]:
+    """Writes the limits. Returns the big clusters' ceilings, {cpufreq policy:
+    kHz}, and the GPU's in Hz (None: held at a manual clock), for a caller with
+    limits of its own to combine. gpu_max is the ceiling the caller has just
+    given the GPU.
+
+    Neither can be read back for that: the kernel applies scaling_max_freq a
+    moment after the write, and the GPU's max_freq also shows a thermal limit
+    that is only there while the chip is hot."""
     frac = _fraction(state.get("tdp"))
+    caps: dict[str, int] = {}
     # CPU: big clusters capped by the TDP; back to full without one.
     for pol in _big_policies():
         fmin = int(_rd(f"{pol}/cpuinfo_min_freq", "0") or 0)
@@ -151,23 +160,26 @@ def apply(state: dict) -> None:
                 em = [(f, (f / fmax) ** GPU_POWER_EXP) for f in avail]
             cap = _snap(avail, _power_cap(em, frac))
         _wr(f"{pol}/scaling_max_freq", cap)
+        caps[pol] = cap
     # GPU: a manual clock wins; else the TDP caps the profile's ceiling.
     d = gpu_dir()
     freqs = gpu_freqs()
     if not d or not freqs:
-        return
+        return caps, None
     manual = state.get("gpu_manual_mhz")
     if manual:
         f = min(freqs, key=lambda x: abs(x - int(manual) * 1_000_000))
         _wr(f"{d}/max_freq", freqs[-1])     # never min above max on the way
         _wr(f"{d}/min_freq", f)
         _wr(f"{d}/max_freq", f)
-        return
+        return caps, None
+    ceiling = gpu_max or int(_rd(f"{d}/max_freq", str(freqs[-1])) or freqs[-1])
     if frac is not None:
         top = freqs[-1]
         cap = _power_cap([(f, (f / top) ** GPU_POWER_EXP) for f in freqs], frac)
-        cur_max = int(_rd(f"{d}/max_freq", str(freqs[-1])) or freqs[-1])
         cur_min = int(_rd(f"{d}/min_freq", str(freqs[0])) or freqs[0])
         if cur_min > cap:
             _wr(f"{d}/min_freq", freqs[0])
-        _wr(f"{d}/max_freq", min(cur_max, cap))
+        ceiling = min(ceiling, cap)
+        _wr(f"{d}/max_freq", ceiling)
+    return caps, ceiling

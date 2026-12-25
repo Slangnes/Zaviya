@@ -360,6 +360,8 @@ install_file "$OVL/usr/lib/systemd/system/sm8550-wifi-backend.path" \
 mkdir -p "$R/usr/lib/systemd/system/NetworkManager.service.d"
 install_file "$OVL/usr/lib/systemd/system/NetworkManager.service.d/99-sm8550-wpa.conf" \
   "$R/usr/lib/systemd/system/NetworkManager.service.d/99-sm8550-wpa.conf" 0644
+install_file "$OVL/usr/lib/systemd/system/NetworkManager-wait-online.service.d/99-steamos-arm-timeout.conf" \
+  "$R/usr/lib/systemd/system/NetworkManager-wait-online.service.d/99-steamos-arm-timeout.conf" 0644
 install_file "$OVL/usr/lib/steamos/sm8550-audio-setup" \
   "$R/usr/lib/steamos/sm8550-audio-setup" 0755
 install_file "$OVL/usr/lib/steamos-arm/save-devcoredump" "$R/usr/lib/steamos-arm/save-devcoredump" 0755
