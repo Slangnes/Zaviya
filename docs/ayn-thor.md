@@ -44,7 +44,7 @@ Steam's Quick Access menu, then the plug icon.
   own system (20 % up to 45 °C, 45 % at 65 °C, 70 % at 85 °C). Silent does, to
   stay quiet.
 - **Bottom screen.** "Turn off" cuts the panel's power. In 1.5 it only set its
-  light to zero.
+  light to zero. A touch or the AYN button brings it back.
 
 ## Change it
 
