@@ -224,7 +224,7 @@ class Daemon:
         except (KeyError, OSError):
             pass
         os.chmod(tmp, 0o664)
-        if os.path.exists(STEAM_FILE) and mounted(f"{BOTTOM}/brightness"):
+        if os.path.exists(STEAM_FILE):
             # Bind mounts follow the inode: rewrite in place, never replace.
             with open(STEAM_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{value}\n")

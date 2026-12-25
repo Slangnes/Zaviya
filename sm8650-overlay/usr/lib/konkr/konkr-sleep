@@ -268,7 +268,9 @@ sysbtn_rebind() {
 pad_event() {
   local e
   for e in /sys/class/input/event*; do
-    [[ $(cat "$e/device/name" 2>/dev/null) == "AYANEO Controller" ]] && { echo "/dev/input/${e##*/}"; return; }
+    case "$(cat "$e/device/name" 2>/dev/null)" in
+      "AYANEO Controller"|"AYN Odin2 Gamepad") echo "/dev/input/${e##*/}"; return ;;
+    esac
   done
 }
 
@@ -392,7 +394,7 @@ pre() {
     # Wake sources too: left on, the charger's and DSPs' notifications and
     # PCI devices woke the device at random while it slept.
     wake_sources
-    timeout 10 sync
+    timeout -k 2 8 sync
     u=$(ufs_off)
     log "pre: kernel handles the devices, ufs unbound=${u:-none}${x:+, usb unbound=$x}"
     return
@@ -403,7 +405,7 @@ pre() {
   if [[ -d /sys/module/${WIFI_MODS[0]} ]]; then
     timeout 15 modprobe -r "${WIFI_MODS[@]}" || log "ath12k unload failed"
   fi
-  timeout 10 sync
+  timeout -k 2 8 sync
   u=$(ufs_off)
   log "pre: audio suspended, touch unbound=$n, wifi=$([[ -d /sys/module/${WIFI_MODS[0]} ]] && echo loaded || echo unloaded), ufs unbound=${u:-none}${x:+, usb unbound=$x}"
 }

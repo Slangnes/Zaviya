@@ -185,8 +185,8 @@ def save_config(cfg: dict) -> None:
 
 # ----------------------------------------------------------------- stats ----
 def battery() -> dict:
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") != "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") != "Battery" or rd(f"{b}/scope", "System") == "Device":
             continue
         try:
             out = {"percent": int(rd(f"{b}/capacity", "0")), "status": rd(f"{b}/status")}
@@ -249,8 +249,8 @@ def cpu() -> dict:
 
 def power_watts() -> float | None:
     """Battery draw in W (voltage x current), None when unknown."""
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") == "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") == "Battery" and rd(f"{b}/scope", "System") != "Device":
             try:
                 w = int(rd(f"{b}/voltage_now")) * int(rd(f"{b}/current_now")) / 1e12
             except ValueError:

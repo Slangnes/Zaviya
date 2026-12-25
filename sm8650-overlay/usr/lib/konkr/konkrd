@@ -85,7 +85,7 @@ GAME_UCLAMP = {"silent": 0, "balanced": 256, "turbo": 512}
 # Xwayland were measured on cpu1 — which makes every menu feel laggy.
 # Android keeps the foreground app on big cores; do the same.
 UI_COMMS = {"gamescope-wl", "Xwayland", "steam", "steamwebhelper",
-            "gamescopereaper", "mangoapp", "inputplumber",
+            "gamescopereaper", "mangoapp",
             # Desktop Mode: same problem, compositor + shell on the A520s
             "kwin_wayland", "kwin_x11", "plasmashell", "krunner",
             "konsole", "dolphin", "plasma-discover", "systemsettings",
@@ -216,15 +216,27 @@ def soc_temp_c() -> float:
     return hottest
 
 
+_SOC_ZONES: list[tuple[str, str]] | None = None
+
+
+def _soc_zones() -> list[tuple[str, str]]:
+    global _SOC_ZONES
+    if _SOC_ZONES is None:
+        zones = []
+        for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+            t = rd(f"{z}/type")
+            if t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t:
+                zones.append((f"{z}/temp", t))
+        _SOC_ZONES = zones
+    return _SOC_ZONES
+
+
 def zone_temps() -> list[tuple[str, float]]:
     """(name, °C) of every CPU/GPU sensor with a believable reading."""
     out = []
-    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
-        t = rd(f"{z}/type")
-        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
-            continue
+    for p, t in _soc_zones():
         try:
-            value = int(rd(f"{z}/temp")) / 1000.0
+            value = int(rd(p)) / 1000.0
         except ValueError:
             continue
         if -20 <= value <= 150:
@@ -251,12 +263,9 @@ def curve_temp_c(zones: list[tuple[str, float]]) -> tuple[float, float]:
 
 def hottest_zone() -> str:
     best, name = -1.0, "?"
-    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
-        t = rd(f"{z}/type")
-        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
-            continue
+    for p, t in _soc_zones():
         try:
-            v = int(rd(f"{z}/temp", "0")) / 1000.0
+            v = int(rd(p, "0")) / 1000.0
         except ValueError:
             continue
         if v > best:
@@ -568,7 +577,7 @@ def apply_cpu(profile: str) -> None:
         if gov in govs:
             wr(f"{pol}/scaling_governor", gov)
         if gov == "schedutil":
-            wr(f"{pol}/schedutil/rate_limit_us", 500)
+            wr(f"{pol}/schedutil/rate_limit_us", 2000)
 
 
 # Highest CPU clocks per profile on the AYN Thor, kHz: policy3 is the four
@@ -926,6 +935,9 @@ class GameBoost:
         self.enabled = conf.getboolean("games", "boost")
         self.avoid_little = conf.getboolean("games", "avoid_little_cores")
         self.big = big_cpus()
+        # Keep UI threads off the prime core (cpu7 on SM8550) so idle menus
+        # do not hold the prime core at 2.96 GHz / 80+ C; games still get all big cores.
+        self.ui_big = (self.big - {max(self.big)}) if len(self.big) >= 5 else self.big
         self.done: dict[int, tuple] = {}  # tid → what was applied
         self.perf: dict = {}              # the running game's own settings
 
@@ -948,7 +960,7 @@ class GameBoost:
             else:
                 io = IO_UI
             game = pid in games_set
-            mask = (cores if game and cores else self.big if self.avoid_little and self.big else None)
+            mask = (cores if game and cores else (self.big if game else self.ui_big) if self.avoid_little and self.big else None)
             want = (val, frozenset(mask or ()), nice if game else None)
             for t in glob.glob(f"/proc/{pid}/task/*"):
                 tid = int(os.path.basename(t))
@@ -1093,8 +1105,8 @@ def stick_leds() -> list[str]:
 
 
 def battery() -> tuple[int, str]:
-    for b in glob.glob("/sys/class/power_supply/*"):
-        if rd(f"{b}/type") == "Battery":
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{b}/type") == "Battery" and rd(f"{b}/scope", "System") != "Device":
             try:
                 return int(rd(f"{b}/capacity", "0")), rd(f"{b}/status")
             except ValueError:
@@ -1696,7 +1708,7 @@ class MenuClicks(threading.Thread):
     def watch(self, path: str) -> None:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         try:
-            prev_buttons, stick_dir = 0, None
+            prev_buttons, stick_dir, prev_stick = 0, None, b""
             while True:
                 r, _, _ = select.select([fd], [], [], 5.0)
                 if not r:
@@ -1706,6 +1718,10 @@ class MenuClicks(threading.Thread):
                     continue
                 # byte 8: L1 0x08, R1 0x04; byte 9: D-pad down/left/right/up
                 buttons = ((rep[8] & 0x0C) << 4) | (rep[9] & 0x0F)
+                stick_raw = rep[48:52]
+                if buttons == prev_buttons and stick_raw == prev_stick:
+                    continue
+                prev_stick = stick_raw
                 x, y = struct.unpack_from("<hh", rep, 48)
                 mag = max(abs(x), abs(y))
                 if mag > self.STICK_ON:
@@ -1887,6 +1903,7 @@ class Daemon:
     def run(self) -> None:
         keymap = {KEY_F13: "F13", KEY_F14: "F14", KEY_F15: "F15", KEY_F24: "F24"}
         next_slow = 0.0
+        next_games = 0.0
         next_ui_check = 0.0
         next_live = 0.0
         power_down_at = None
@@ -1990,7 +2007,9 @@ class Daemon:
                     live = self.leds.live_color(mode) if mode in ("battery", "heat") else None
                     if live is not None and getattr(self.leds, "shown_rgb", None) != (mode, live):
                         self.leds.apply_sticks(self.st)
-                self.games.tick(p)
+                if now >= next_games:
+                    next_games = now + (1.0 if CURRENT_APPID else 3.0)
+                    self.games.tick(p)
                 # a game with settings of its own started or quit
                 if json.dumps(game_perf(self.st), sort_keys=True) != self.perf_key:
                     self.apply_profile(flash=False)

@@ -15,6 +15,7 @@ RTC=/sys/class/rtc/rtc0/wakealarm
 battery() {
   for b in /sys/class/power_supply/*; do
     [ "$(cat "$b/type" 2>/dev/null)" = Battery ] || continue
+    [ "$(cat "$b/scope" 2>/dev/null)" != Device ] || continue
     [ "$(cat "$b/present" 2>/dev/null || echo 1)" = 1 ] || continue
     echo "$b"; return 0
   done
