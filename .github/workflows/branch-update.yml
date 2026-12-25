@@ -1,15 +1,17 @@
 # Updates for the AYN Thor from this repository (scripts/build-branch-update.py).
 #
-# Pull requests: builds the package with a throwaway key, to show that every
-# changed file finds its place. Pushes: publishes a release when BRANCH_VERSION
-# names one that isn't out yet. That needs the secret UPDATE_SIGNING_KEY, the
-# private half of steamos-overlay/usr/share/steamos-arm/update/signing.pub.
+# Not finished: the official 1.5 has no update package on GitHub (the last one
+# is 1.4), so the list of its files has to come from an installed 1.5 first.
+# Until then this only runs by hand, and stops at that step.
+#
+# On main it publishes a release when BRANCH_VERSION names one that isn't out
+# yet. That needs the secret UPDATE_SIGNING_KEY, the private half of
+# steamos-overlay/usr/share/steamos-arm/update/signing.pub. Anything else is a
+# test build with a throwaway key.
 name: Branch update
 
 on:
-  pull_request:
-  push:
-    branches: [main, cc-/beautiful-albattani-ivkzi0]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -34,7 +36,7 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNING_KEY: ${{ github.event_name == 'push' && secrets.UPDATE_SIGNING_KEY || '' }}
+          SIGNING_KEY: ${{ github.ref == 'refs/heads/main' && secrets.UPDATE_SIGNING_KEY || '' }}
         run: |
           set -eu
           version=$(tr -d '[:space:]' < BRANCH_VERSION)
