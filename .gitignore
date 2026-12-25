@@ -41,6 +41,7 @@
 !/tests/test_thor_panels.py
 !/tests/test_thor_heat.py
 !/tests/test_thor_heat_hotfix.py
+!/tests/test_branch_update.py
 /.version
 
 # Kernel build output

@@ -1,0 +1,111 @@
+# Updates for the AYN Thor from this repository (scripts/build-branch-update.py).
+#
+# Not finished: the official 1.5 has no update package on GitHub (the last one
+# is 1.4), so the list of its files has to come from an installed 1.5 first.
+# Until then this only runs by hand, and stops at that step.
+#
+# On main it publishes a release when BRANCH_VERSION names one that isn't out
+# yet. That needs the secret UPDATE_SIGNING_KEY, the private half of
+# steamos-overlay/usr/share/steamos-arm/update/signing.pub. Anything else is a
+# test build with a throwaway key.
+name: Branch update
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: branch-update-${{ github.event_name }}-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Version and key
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ github.ref == 'refs/heads/main' && secrets.UPDATE_SIGNING_KEY || '' }}
+        run: |
+          set -eu
+          version=$(tr -d '[:space:]' < BRANCH_VERSION)
+          echo "$version" | grep -qE '^[0-9]+(\.[0-9]+)+$'
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          publish=false
+          umask 077
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::notice::No signing key here: test build only."
+            openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/key.pem"
+          else
+            printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+            openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout > "$RUNNER_TEMP/key.pub"
+            if ! cmp -s "$RUNNER_TEMP/key.pub" steamos-overlay/usr/share/steamos-arm/update/signing.pub; then
+              echo "::error::UPDATE_SIGNING_KEY does not belong to signing.pub: devices would refuse the update."
+              exit 1
+            fi
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+            if echo "$tags" | grep -qxF "refs/tags/v$version"; then
+              echo "::notice::v$version is already out. Raise BRANCH_VERSION to publish the next one."
+            else
+              publish=true
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      - name: Fetch the start of the official 1.5 package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api 'repos/hashtagbasit/Zaviya/releases?per_page=30' \
+            --jq '.[] | .tag_name as $tag | .assets[] | "\($tag) \(.name) \(.size) \(.browser_download_url)"' > assets.txt
+          url=$(awk '$2 ~ /^steamos-arm-sm8550-1\.5(\.0)?(-full)?\.sau(\.001)?$/ {print $4; exit}' assets.txt)
+          if [ -z "$url" ]; then
+            echo "::error::No official 1.5 update package for sm8550. What there is:"
+            cut -d' ' -f1-3 assets.txt
+            exit 1
+          fi
+          curl -fsSL --retry 3 -r 0-100663295 -o "$RUNNER_TEMP/base.sau" "$url"
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir out
+          python3 scripts/build-branch-update.py --base "$RUNNER_TEMP/base.sau" --version "$VERSION" \
+            --sign-key "$RUNNER_TEMP/key.pem" --output "out/steamos-arm-sm8550-$VERSION.sau"
+          rm "$RUNNER_TEMP/key.pem"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.publish == 'true'
+        with:
+          name: update
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name update --dir out
+          gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zaviya $VERSION for the AYN Thor" \
+            --notes "Installs over Zaviya 1.5 on devices set to take updates from this repository."
