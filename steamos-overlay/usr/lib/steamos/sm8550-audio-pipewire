@@ -5,6 +5,8 @@
 # Do not hammer volume (that pops the Game Mode OSD). Watch DP flips only.
 set +e
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+# pactl's answers are read below, and it gives them in the system's language.
+export LC_ALL=C
 
 # SM8650 (KONKR Pocket FIT / AYANEO Pocket S2) uses UCM HiFi via WirePlumber
 # (53-konkr-audio.conf). The pro-audio + MI2S policy below is Odin 2 only and
@@ -89,10 +91,11 @@ card_name() {
 }
 
 drm_dp() {
-  local f
+  local f status
   for f in /sys/class/drm/card*-DP-*/status /sys/class/drm/card*-HDMI-A-*/status; do
     [[ -r "$f" ]] || continue
-    [[ "$(tr -d '[:space:]' <"$f")" == connected ]] && return 0
+    read -r status <"$f"
+    [[ "$status" == connected ]] && return 0
   done
   return 1
 }
@@ -287,9 +290,21 @@ fi
 last=off
 drm_dp && last=on
 log "watch last_dp=${last}"
+# The audio server tells about volume changes. Asking it every 2 s started a
+# dozen processes each time, all day and in games.
+exec {events}< <(while true; do
+  echo "looking again"
+  pactl subscribe 2>/dev/null | grep --line-buffered -E "'(new|change|remove)' on (sink|server)( |$)"
+  sleep 3
+done)
 while true; do
-  sleep 2
-  save_volume
+  if read -r -t 2 -u "$events" _; then
+    # a slider being dragged is many of them: save once it rests
+    while read -r -t 0.5 -u "$events" _; do :; done
+    save_volume
+  elif (( $? <= 128 )); then            # not the 2 s: the loop above was killed
+    sleep 2
+  fi
   cur=off
   drm_dp && cur=on
   if [[ "$cur" != "$last" ]]; then

@@ -716,6 +716,78 @@ class BacklightDaemonRuns(unittest.TestCase):
             self.assertTrue(mod.rd(f"{tmp}/comm"))
 
 
+class AudioWatcher(unittest.TestCase):
+    """sm8550-audio-pipewire --watch with a stand-in for pactl, on a German system."""
+    SCRIPT = ROOT / "steamos-overlay/usr/lib/steamos/sm8550-audio-pipewire"
+    PACTL = """#!/bin/bash
+echo "$*" >>"$FAKE/calls"
+[[ $LC_ALL == C ]] || german="s/Event/Ereignis/; s/on sink/auf Ziel/; s/Mute: no/Stumm: nein/; s/Volume/Lautstärke/"
+case "$*" in
+  "list short cards") echo "42 alsa_card.platform-sound alsa" ;;
+  "list short sinks") echo "52 alsa_output.platform-sound.pro-output-0 PipeWire" ;;
+  get-default-sink) echo alsa_output.platform-sound.pro-output-0 ;;
+  get-sink-volume*) echo "Volume: front-left: 1 / $(cat "$FAKE/volume") / -9 dB" ;;
+  get-sink-mute*) echo "Mute: no" ;;
+  subscribe) exec sed -u "$german" "$FAKE/events" ;;
+esac | sed -u "$german"
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "bin").mkdir()
+        for name, text in (("pactl", self.PACTL), ("amixer", "#!/bin/sh\n")):
+            (self.dir / "bin" / name).write_text(text)
+            (self.dir / "bin" / name).chmod(0o755)
+        (self.dir / "volume").write_text("25%")
+        os.mkfifo(self.dir / "events")
+        self.plug = self.dir / "drm/card0-DP-1/status"
+        self.plug.parent.mkdir(parents=True)
+        self.plug.write_text("disconnected\n")
+        script = self.SCRIPT.read_text().replace("/sys/class/drm", str(self.dir / "drm"))
+        self.assertIn('export PATH="', script)
+        (self.dir / "watch").write_text(script.replace('export PATH="', f'export PATH="{self.dir}/bin:'))
+
+    def saved(self):
+        return "".join(f.read_text() for f in (self.dir / "state/steamos-arm/volume").glob("*") if f.suffix != ".tmp")
+
+    def wait(self, done, what):
+        end = time.monotonic() + 10
+        while not done():
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(0.05)
+
+    def test_it_is_told_about_the_volume_and_looks_at_the_plug(self):
+        log = open(self.dir / "log", "w")
+        self.addCleanup(log.close)
+        alive, held = os.pipe()             # ends when the last of its processes has
+        watcher = subprocess.Popen(["bash", str(self.dir / "watch"), "--watch"], stdout=log, stderr=log,
+                                   start_new_session=True, pass_fds=(held,),
+                                   env={**os.environ, "FAKE": str(self.dir), "HOME": str(self.dir),
+                                        "XDG_STATE_HOME": str(self.dir / "state"), "LC_ALL": "de_DE.UTF-8"})
+        os.close(held)
+        self.addCleanup(os.close, alive)
+        self.addCleanup(os.read, alive, 1)
+        self.addCleanup(watcher.wait)
+        self.addCleanup(os.killpg, watcher.pid, signal.SIGKILL)
+        self.wait(lambda: self.saved() == "25% no\n", "the volume at the start")
+        calls = (self.dir / "calls").read_text()
+        time.sleep(2.5)
+        self.assertEqual((self.dir / "calls").read_text(), calls, "it asked although nothing had changed")
+        with open(self.dir / "events", "w") as events:
+            print("Event 'new' on sink-input #7", file=events, flush=True)          # a sound, not the volume
+            time.sleep(0.8)
+            self.assertEqual((self.dir / "calls").read_text(), calls)
+            for volume in ("30%", "36%", "43%"):
+                (self.dir / "volume").write_text(volume)
+                print("Event 'change' on sink #52", file=events, flush=True)
+            self.wait(lambda: self.saved() == "43% no\n", "the volume after a change")
+            self.assertEqual((self.dir / "calls").read_text().count("get-sink-volume"), 2)
+            self.plug.write_text("connected\n")
+            self.wait(lambda: "DP flip off -> on" in (self.dir / "log").read_text(), "the plug")
+
+
 class LoadoutPanel(unittest.TestCase):
     """Zaviya Loadout's panel asks its engine three things all day, in games
     too. The engine only starts when it has something to do."""
