@@ -65,9 +65,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          gh api repos/hashtagbasit/Zaviya/releases/tags/v1.5 \
-            --jq '.assets[] | "\(.name) \(.size) \(.browser_download_url)"' | grep sm8550 | tee assets.txt
-          url=$(awk '$1 ~ /^steamos-arm-sm8550-1\.5(\.0)?(-full)?\.sau(\.001)?$/ {print $3; exit}' assets.txt)
+          gh api 'repos/hashtagbasit/Zaviya/releases?per_page=30' \
+            --jq '.[] | .tag_name as $tag | .assets[] | "\($tag) \(.name) \(.size) \(.browser_download_url)"' > assets.txt
+          url=$(awk '$2 ~ /^steamos-arm-sm8550-1\.5(\.0)?(-full)?\.sau(\.001)?$/ {print $4; exit}' assets.txt)
+          if [ -z "$url" ]; then
+            echo "::error::No official 1.5 update package for sm8550. What there is:"
+            cut -d' ' -f1-3 assets.txt
+            exit 1
+          fi
           curl -fsSL --retry 3 -r 0-100663295 -o "$RUNNER_TEMP/base.sau" "$url"
       - name: Build
         env:
