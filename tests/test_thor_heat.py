@@ -883,6 +883,38 @@ class KeptGameSettings(unittest.TestCase):
         self.session(0, 0)
         self.assertEqual((self.rate, self.konkrd["profile"]), (0, "balanced"))
 
+    def test_and_only_once_however_long_konkrd_is_away(self):
+        self.config["per_game"]["5"]["refresh"] = 120
+        self.rate = 60
+        with mock.patch.object(self.mod, "set_refresh", side_effect=self.mod.set_refresh) as put:
+            self.session(5, (0, 99), 0, 0, 0)
+        self.assertEqual([c.args for c in put.call_args_list], [(120,), (60,)])
+
+    def test_also_when_the_game_is_back_before_konkrd(self):
+        self.config["per_game"]["5"]["refresh"] = 120
+        self.rate = 60
+        self.session(5, (0, 2), 5, 5, 0, 0)
+        self.assertEqual((self.rate, self.konkrd["profile"]), (60, "balanced"))
+        self.session(5, 5)
+        self.rate = 0                                           # a new gamescope
+        self.session((0, 2), 5)
+        self.assertEqual(self.rate, 120)
+        self.session(5, 0)                                      # (and this service started again in between)
+        self.assertEqual((self.rate, self.konkrd["profile"]), (0, "balanced"))
+
+    def test_names_that_are_not_utf_8(self):
+        # The kernel cuts a process's name after 15 bytes, also in the middle of a
+        # character. The search for Steam reads them all, as does that for an app's.
+        odd = subprocess.Popen([sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\xe4', 0, 0, 0); "
+                                "print(flush=True); time.sleep(60)"], stdout=subprocess.PIPE)
+        self.addCleanup(odd.stdout.close)
+        self.addCleanup(odd.wait)
+        self.addCleanup(odd.kill)
+        odd.stdout.readline()
+        self.assertEqual(self.mod.rd(f"/proc/{odd.pid}/comm"), "\ufffd")
+        self.assertIn(odd.pid, self.mod.descendants(os.getpid()))
+        self.assertEqual(self.mod.run("printf", r"\344pp"), "\ufffdpp")        # a window's title
+
 
 class BottomScreen(unittest.TestCase):
     """The bottom screen waits for news instead of asking, and its panel can
@@ -1076,10 +1108,13 @@ class BottomScreen(unittest.TestCase):
             threading.Thread(target=self.mod.watch_home_gesture, daemon=True).start()
             time.sleep(0.5)
             self.assertLess(len([c for c in sleep.call_args_list if c.args[0] < 0.2]), 3)
+            button = self.dir / "bottom-screen.dash"
             for _ in range(2):              # the first time there is no such file yet
-                (self.dir / "bottom-screen.dash").touch()
+                button.touch()
                 self.assertTrue(pressed.acquire(timeout=2))
-                time.sleep(0.1)
+                made = button.stat().st_mtime
+                os.utime(button, (made + 0.01, made + 0.01))    # konkrd sets the time of what it has made: one press
+                self.assertFalse(pressed.acquire(timeout=0.2))
         self.assertEqual(self.ran[-1], {"op": "set", "bottom_on": True})    # "Turn off" had put the light out
         self.assertEqual(self.panel(), ["1", "0"])
 
@@ -1142,6 +1177,38 @@ class BottomScreen(unittest.TestCase):
         self.assertEqual(self.panel(), [])
         self.touched(300)
         self.assertEqual(self.ran, [("gamescopectl", "drm_sleep_internal_screen", "0"), {"op": "set", "bottom_on": True}])
+
+    def test_an_app_that_opens_while_it_goes_off_is_seen(self):
+        self.config["game_off_s"] = 30
+        tell, app = self.mod.run, threading.Thread(target=self.mod.NAV.app_in_front, args=("an.app",))
+
+        def slowly(*cmd, **_):
+            if cmd[-1] == "1":
+                app.start()
+                time.sleep(0.1)
+            return tell(*cmd)
+        with mock.patch.object(self.mod, "run", slowly):
+            self.assertEqual(self.at(9000, touch=100)[0], "1")
+            app.join(2)
+        self.assertFalse(self.mod.PANEL.off)
+
+    def test_turned_off_before_a_restart(self):
+        for light, desktop, told in ((None, False, []), ({"bottom_on": True}, False, []),
+                                     ({"bottom_on": False}, True, []), ({"bottom_on": False}, False, ["1"])):
+            with mock.patch.object(self.mod, "dual_backlight", lambda req=None: light), \
+                 mock.patch.object(self.mod, "ThreadingHTTPServer", side_effect=KeyboardInterrupt), \
+                 mock.patch.object(self.mod, "DESKTOP", desktop):
+                self.assertRaises(KeyboardInterrupt, self.mod.main)
+            self.assertEqual((self.panel(), self.mod.PANEL.off), (told, bool(told)), (light, desktop))
+        self.mod.NAV.app_in_front("a.companion")
+        self.assertEqual(self.ran, [])
+        self.mod.PANEL.wake(asked=True)                         # the AYN button
+        self.assertEqual(self.ran, [("gamescopectl", "drm_sleep_internal_screen", "0"), {"op": "set", "bottom_on": True}])
+
+    def test_the_pages_have_room_for_every_app_id(self):
+        # those of games added to Steam by hand are above 2^31
+        for page in (ROOT / "dualscreen-overlay/usr/lib/steamos-arm/bottom-screen/qml").rglob("*.qml"):
+            self.assertNotRegex(page.read_text(), r"property int \w*([Aa]pp[Ii]d|[Gg]ameId)\b", page.name)
 
     def test_the_loadout_tiles_are_asked_for_when_something_moved(self):
         moved, asked = [(1,)], []

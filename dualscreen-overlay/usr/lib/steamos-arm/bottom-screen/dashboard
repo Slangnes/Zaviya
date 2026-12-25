@@ -111,7 +111,8 @@ def log(msg: str) -> None:
 
 def rd(path: str, default: str = "") -> str:
     try:
-        with open(path, encoding="utf-8") as fh:
+        # (the kernel can cut a process's name in the middle of a character)
+        with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read().strip()
     except OSError:
         return default
@@ -119,7 +120,7 @@ def rd(path: str, default: str = "") -> str:
 
 def run(*cmd: str, timeout: float = 5.0) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -634,9 +635,11 @@ class Games:
             log(f"{BEFORE_GAME}: {exc}")
 
     def restore_before(self) -> None:
-        if self.apply(self.before or {}):       # else konkrd is starting: again at the next look
+        if self.apply(self.before or {}):
             log("game left: settings from before it")
             self.keep_before(None)
+        else:           # konkrd is starting: again at the next look, without what it has no part in
+            self.before.pop("refresh", None)
 
     def watch(self) -> None:
         try:
@@ -668,6 +671,8 @@ class Games:
                 if appid and str(appid) in per:
                     if self.before is None:
                         self.keep_before(self.current_settings())
+                    elif "refresh" not in self.before:          # back already; the rest waits for konkrd
+                        self.keep_before({**self.before, "refresh": self.current_settings()["refresh"]})
                     log(f"game {appid}: its remembered settings")
                     self.apply(per[str(appid)])
                     self.due = False
@@ -1575,9 +1580,9 @@ def descendants(pid: int) -> set[int]:
     children: dict[int, list[int]] = {}
     for stat in glob.glob("/proc/[0-9]*/stat"):
         try:
-            fields = Path(stat).read_text().rsplit(")", 1)[1].split()
+            fields = rd(stat).rsplit(")", 1)[1].split()
             children.setdefault(int(fields[1]), []).append(int(stat.split("/")[2]))
-        except (OSError, IndexError, ValueError):
+        except (IndexError, ValueError):
             continue
     out, todo = set(), [pid]
     while todo:
@@ -1767,7 +1772,9 @@ class BottomPanel:
 
     def wake(self, asked: bool = False) -> None:
         """For something new to see. "Turn off" lasts until a touch or a button."""
-        if asked or self.auto:
+        with self.lock:             # (idle() may be switching it off right now)
+            on = asked or self.auto
+        if on:
             self.set(True)
 
     def touched(self) -> None:
@@ -1819,8 +1826,9 @@ def watch_home_gesture() -> None:
                 m = f.stat().st_mtime
             except OSError:
                 continue
-            if m != last[f]:
-                last[f] = m
+            pressed = abs(m - last[f]) > 0.05       # konkrd makes the file, then sets its time: one press
+            last[f] = m
+            if pressed:
                 try:
                     PANEL.wake(asked=True)
                     act()
@@ -2769,6 +2777,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    if (dual_backlight() or {}).get("bottom_on") is False:
+        PANEL.set(False)            # "Turn off" lasts over a restart: its light is still out
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
